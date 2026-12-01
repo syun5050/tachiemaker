@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "sample": "idle__neutral",
+  "status": "fixed",
+  "finding": "袖は要修正",
+  "original_inspection": "runs/demo/matte/inspection.json",
+  "before": "runs/demo/matte/idle__neutral.png",
+  "after": "runs/demo/review/parts/body/standard.png + arms",
+  "left_arm": "review/parts/left_arm/down.png",
+  "right_arm": "review/parts/right_arm/down.png",
+  "masks": {
+    "left_base": "review_sleeve/masks/left_arm_base.png",
+    "left_correction": "review_sleeve/masks/left_arm_correction.png",
+    "right_base": "review_sleeve/masks/right_arm_base.png",
+    "right_correction": "review_sleeve/masks/right_arm_correction.png"
+  },
+  "previews": {
+    "compare": "runs/demo/review/acceptance/sleeve_compare.png",
+    "before_white": "runs/demo/review/acceptance/sleeve_before_white.png",
+    "before_black": "runs/demo/review/acceptance/sleeve_before_black.png",
+    "after_white": "runs/demo/review/acceptance/sleeve_after_white.png",
+    "after_black": "runs/demo/review/acceptance/sleeve_after_black.png"
+  }
+}

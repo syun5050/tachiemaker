@@ -1,0 +1,41 @@
+# Internal notes
+notes/
+
+# Runtime lock files
+.tachiemaker.lock
+
+# Local archive of test/install temporary folders
+_trash/
+
+# Virtual environments
+.venv/
+venv/
+env/
+.eggs/
+*.egg-info/
+build/
+dist/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Model weights and downloaded model artifacts
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+models/
+
+# Large generated artifacts
+*.zip
+examples/**/runs/
+examples/review_export/
+*.log

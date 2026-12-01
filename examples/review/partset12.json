@@ -1,0 +1,107 @@
+{
+  "set_id": "review-sample",
+  "canvas": {
+    "width": 320,
+    "height": 480
+  },
+  "slots": [
+    {
+      "id": "body",
+      "label": "胴体",
+      "options": [
+        {
+          "id": "standard",
+          "label": "標準"
+        }
+      ],
+      "default": "standard"
+    },
+    {
+      "id": "left_arm",
+      "label": "左腕",
+      "options": [
+        {
+          "id": "down",
+          "label": "下ろす"
+        }
+      ],
+      "default": "down"
+    },
+    {
+      "id": "right_arm",
+      "label": "右腕",
+      "options": [
+        {
+          "id": "down",
+          "label": "下ろす"
+        },
+        {
+          "id": "up",
+          "label": "上げる"
+        }
+      ],
+      "default": "down"
+    },
+    {
+      "id": "face",
+      "label": "顔",
+      "options": [
+        {
+          "id": "neutral",
+          "label": "通常"
+        },
+        {
+          "id": "smile",
+          "label": "笑顔"
+        },
+        {
+          "id": "surprise",
+          "label": "驚き"
+        }
+      ],
+      "default": "neutral"
+    },
+    {
+      "id": "ornament",
+      "label": "髪飾り",
+      "options": [
+        {
+          "id": "none",
+          "label": "なし"
+        },
+        {
+          "id": "pin",
+          "label": "星ピン"
+        }
+      ],
+      "default": "none"
+    }
+  ],
+  "fixed": [
+    {
+      "id": "back-hair",
+      "label": "後ろ髪",
+      "visible": true
+    },
+    {
+      "id": "bangs",
+      "label": "前髪",
+      "visible": true
+    },
+    {
+      "id": "guides",
+      "label": "検品用目印",
+      "visible": false
+    }
+  ],
+  "draw_order": [
+    "back-hair",
+    "body",
+    "left_arm",
+    "right_arm",
+    "face",
+    "bangs",
+    "ornament",
+    "guides"
+  ]
+}

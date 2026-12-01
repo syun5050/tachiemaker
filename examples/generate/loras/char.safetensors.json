@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "name": "sorachar-v1",
+  "base_repo": "OpenMOSS-Team/MOSS-Image-Base",
+  "base_revision": "0123456789abcdef0123456789abcdef01234567",
+  "sha256": "9d9b0743cf09ddd41e503f51656316238eb4878c398d92ceb70e49786487bc27",
+  "source": {
+    "dataset_fingerprint": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "trainer_repo": "KohakuBlueleaf/KohakuMossTrainer",
+    "trainer_commit": "fedcba9876543210fedcba9876543210fedcba98"
+  },
+  "target_layers": [
+    "blocks.0",
+    "blocks.1"
+  ],
+  "tensor_keys": [
+    "blocks.0.lora_down.weight",
+    "blocks.0.lora_up.weight",
+    "blocks.1.lora_down.weight",
+    "blocks.1.lora_up.weight"
+  ],
+  "tensor_shapes": {
+    "blocks.0.lora_down.weight": [
+      4,
+      32
+    ],
+    "blocks.0.lora_up.weight": [
+      32,
+      4
+    ],
+    "blocks.1.lora_down.weight": [
+      4,
+      32
+    ],
+    "blocks.1.lora_up.weight": [
+      32,
+      4
+    ]
+  }
+}

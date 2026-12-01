@@ -1,0 +1,540 @@
+"""Task 10: publish a complete PSD/PNG/mapping set, read it back and verify.
+
+A set is committed only after every part combination is accepted, every
+accepted fingerprint matches the current part set, the PSD passes its
+structural checks, and all PSD-rendered states match the transparent PNGs on
+both white and black backgrounds within 1/255 per RGB channel.
+
+The set is written in a temporary directory and renamed to sets/<set_id> at
+the end. A failed or interrupted export never touches an existing set.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import shutil
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+import numpy as np
+from PIL import Image
+from psd_tools import PSDImage
+from psd_tools.composite import composite as _psd_composite
+
+from .combos import Manifest, Reviews, combo_fingerprint
+from .export import (
+    BACKGROUNDS, MAX_CHANNEL_DIFF, PartAssets, compose, inspect_psd,
+    max_diff_on_backgrounds, write_psd,
+)
+from .jobs import (
+    PIPELINE_VERSION, PartsSnapshot, ProjectBusyError, ProjectLock,
+    atomic_write_json, fingerprint, sha256_file, sha256_json, utc_now,
+)
+from .review import PartsManifest, load_reviewed_assets
+from .schema import NONE_OPTION, SLOT_ORDER, PartSet, load_partset, validate_id
+
+SET_VERSION = "set-v1"
+SETS_DIR = "sets"
+SET_RECORD = "set.json"
+PSD_NAME = "character.psd"
+PNG_DIR = "png"
+
+
+class ExportError(ValueError):
+    pass
+
+
+class ExportInterrupted(RuntimeError):
+    pass
+
+
+@dataclass
+class ExportResult:
+    set_id: str
+    set_dir: Path
+    record: dict[str, Any]
+    reused: bool
+
+
+def _run_paths(project: Path, run_id: str) -> tuple[Path, Path, Path]:
+    run_dir = project / "runs" / run_id
+    review_dir = run_dir / "review"
+    return run_dir, review_dir, review_dir / "combos.json"
+
+
+def _load_inputs(project: Path, run_id: str, partset_path: Path, parts_path: Path | None):
+    run_dir, review_dir, combos_path = _run_paths(project, run_id)
+    if not combos_path.is_file():
+        raise ExportError(f"combos.json がありません: {combos_path}")
+    combos = Manifest.model_validate_json(combos_path.read_text(encoding="utf-8-sig"))
+    review_path = review_dir / "review.json"
+    if not review_path.is_file():
+        raise ExportError(f"review.json がありません: {review_path}")
+    reviews = Reviews.model_validate_json(review_path.read_text(encoding="utf-8-sig"))
+    partset = load_partset(partset_path)
+    selected_parts = Path(parts_path) if parts_path is not None else Path(combos.parts_manifest)
+    if not selected_parts.is_file():
+        raise ExportError(f"parts.json がありません: {selected_parts}")
+    if combos.set_id != partset.set_id:
+        raise ExportError(f"組み合わせの set_id が違います: {combos.set_id}")
+    parts = PartsManifest.model_validate_json(selected_parts.read_text(encoding="utf-8-sig"))
+    if parts.set_id != partset.set_id or tuple(parts.canvas) != (
+        partset.canvas.width, partset.canvas.height
+    ):
+        raise ExportError("parts.json と部位セットの set_id/キャンバスが違います")
+    return combos, reviews, partset, parts, selected_parts
+
+
+def _current_snapshot(
+    partset: PartSet, parts: PartsManifest, parts_path: Path
+) -> PartsSnapshot:
+    """Snapshot from the actual material files, not merely the manifest hashes."""
+    run_dir = parts_path.parent.parent
+    option_materials: dict[str, str] = {}
+    for key, record in parts.options.items():
+        path = run_dir / record.image
+        if not path.is_file():
+            raise ExportError(f"素材がありません: {path}")
+        option_materials[key] = sha256_file(path)
+    fixed_materials: dict[str, str] = {}
+    for key, record in parts.fixed.items():
+        path = run_dir / record.image
+        if not path.is_file():
+            raise ExportError(f"固定素材がありません: {path}")
+        fixed_materials[key] = sha256_file(path)
+    base = PartsSnapshot.model_validate(parts.snapshot) if parts.snapshot else None
+    return PartsSnapshot.from_partset(
+        partset, option_materials, fixed_materials,
+        join=base.join if base else "",
+    )
+
+
+def _visible_layers(partset: PartSet, selection: Mapping[str, str]) -> list[str]:
+    visible: list[str] = []
+    for layer_id in partset.draw_order:
+        if partset.is_slot(layer_id):
+            chosen = selection[layer_id]
+            if chosen != NONE_OPTION:
+                visible.append(f"slot:{layer_id}:{chosen}")
+        else:
+            fixed = partset.fixed_layer(layer_id)
+            if fixed.visible:
+                visible.append(f"fixed:{fixed.id}")
+    return visible
+
+
+def _layer_table(partset: PartSet) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    slots: list[dict[str, Any]] = []
+    fixed: list[dict[str, Any]] = []
+    layers: dict[str, Any] = {}
+    for slot in partset.slots:
+        options = []
+        for opt in slot.image_options():
+            layer_id = f"slot:{slot.id}:{opt.id}"
+            options.append({
+                "id": opt.id, "label": opt.label, "name": opt.label, "layer": layer_id,
+                "visible_default": opt.id == slot.default,
+            })
+            layers[layer_id] = {
+                "kind": "slot", "slot": slot.id, "option": opt.id,
+                "name": opt.label, "group": slot.label,
+            }
+        slots.append({
+            "id": slot.id, "label": slot.label, "group": slot.label,
+            "default": slot.default, "options": options,
+        })
+    for fx in partset.fixed:
+        layer_id = f"fixed:{fx.id}"
+        fixed.append({
+            "id": fx.id, "label": fx.label, "name": fx.label, "layer": layer_id,
+            "visible_default": fx.visible,
+        })
+        layers[layer_id] = {"kind": "fixed", "name": fx.label}
+    return slots, fixed, layers
+
+
+def _render_from_table(psd: PSDImage, record: dict[str, Any], visible_layers: list[str]) -> Image.Image:
+    visible = set(visible_layers)
+    saved = [(layer, layer.visible) for layer in psd.descendants()]
+    try:
+        top = {layer.name: layer for layer in psd}
+        for slot in record["slots"]:
+            group = top[slot["group"]]
+            group.visible = True
+            for opt in slot["options"]:
+                child = next(c for c in group if c.name == opt["name"])
+                child.visible = opt["layer"] in visible
+        for fx in record["fixed"]:
+            layer = top[fx["name"]]
+            layer.visible = fx["layer"] in visible
+        color, _, alpha = _psd_composite(psd, force=True)
+    finally:
+        for layer, was_visible in saved:
+            layer.visible = was_visible
+    rgba = np.concatenate([np.where(alpha > 0, color, 0.0), alpha], axis=2)
+    return Image.fromarray(np.rint(np.clip(rgba, 0.0, 1.0) * 255.0).astype(np.uint8), "RGBA")
+
+
+def _accepted_gate(
+    partset: PartSet, combos: Manifest, reviews: Reviews,
+    current_fps: dict[str, str],
+) -> None:
+    expected = {partset.combo_id(s): s for s in partset.combinations()}
+    missing = sorted(set(expected) - set(combos.combos))
+    extra = sorted(set(combos.combos) - set(expected))
+    if missing or extra:
+        raise ExportError(
+            "組み合わせが部位セットと一致しません: "
+            f"欠落 {missing[:8]}{'...' if len(missing) > 8 else ''} "
+            f"余分 {extra[:8]}{'...' if len(extra) > 8 else ''}"
+        )
+    not_accepted = sorted(
+        cid for cid in expected
+        if reviews.decisions.get(cid) is None
+        or reviews.decisions[cid].status != "accepted"
+    )
+    if not_accepted:
+        listing = ", ".join(not_accepted[:24])
+        raise ExportError(
+            f"未採用の組が {len(not_accepted)} 件あるため完成セットを確定できません: {listing}"
+        )
+    mismatch = sorted(
+        cid for cid in expected
+        if reviews.decisions[cid].combo_fingerprint != current_fps[cid]
+    )
+    if mismatch:
+        raise ExportError(
+            "採用時の組指紋が現在の素材・描画順と違うため完成セットを確定できません: "
+            f"{len(mismatch)} 件 {', '.join(mismatch[:24])}"
+        )
+
+
+def _write_png(image: Image.Image, path: Path) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path, format="PNG")
+    return sha256_file(path)
+
+
+def _build_record(
+    partset: PartSet, combos: Manifest, reviews: Reviews, set_id: str,
+    set_fingerprint: str, png_hashes: dict[str, str], psd_hash: str,
+    checks: list[Any], max_diff: dict[str, int], state_count: int,
+) -> dict[str, Any]:
+    slots, fixed, layers = _layer_table(partset)
+    combos_table: list[dict[str, Any]] = []
+    for selection in partset.combinations():
+        cid = partset.combo_id(selection)
+        visible = _visible_layers(partset, selection)
+        combos_table.append({
+            "combo_id": cid,
+            "selection": dict(selection),
+            "visible_layers": visible,
+            "png": f"{PNG_DIR}/{cid}.png",
+            "png_sha256": png_hashes[cid],
+        })
+    combos_table.sort(key=lambda entry: entry["combo_id"])
+    default_selection = partset.default_selection()
+    return {
+        "schema": 1,
+        "version": SET_VERSION,
+        "set_id": set_id,
+        "set_fingerprint": set_fingerprint,
+        "partset_set_id": partset.set_id,
+        "canvas": [partset.canvas.width, partset.canvas.height],
+        "draw_order": list(partset.draw_order),
+        "default_selection": default_selection,
+        "default_visible_layers": _visible_layers(partset, default_selection),
+        "slots": slots,
+        "fixed": fixed,
+        "layers": layers,
+        "combos": combos_table,
+        "combo_count": len(combos_table),
+        "psd": PSD_NAME,
+        "psd_sha256": psd_hash,
+        "png_count": len(combos_table),
+        "checks": [
+            {"name": c.name, "ok": bool(c.ok), "detail": c.detail} for c in checks
+        ],
+        "max_rgb_diff": max_diff,
+        "state_count": state_count,
+        "created_at": utc_now(),
+    }
+
+
+def _validate_existing_set(
+    set_dir: Path, set_id: str, partset: PartSet, assets: PartAssets
+) -> dict[str, Any]:
+    record_path = set_dir / SET_RECORD
+    if not record_path.is_file():
+        raise ExportError("set.json がありません")
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ExportError(f"set.json を読めません: {exc}") from exc
+    if record.get("set_id") != set_id:
+        raise ExportError("set.json の set_id が一致しません")
+    expected = {partset.combo_id(s) for s in partset.combinations()}
+    entries = record.get("combos")
+    if not isinstance(entries, list):
+        raise ExportError("set.json に対応表がありません")
+    entry_ids = [entry.get("combo_id") for entry in entries]
+    if len(entry_ids) != len(set(entry_ids)):
+        duplicate = next(
+            cid for cid in entry_ids
+            if entry_ids.count(cid) > 1
+        )
+        raise ExportError(f"set.json に重複した組IDがあります: {duplicate}")
+    by_id = {entry.get("combo_id"): entry for entry in entries}
+    if set(by_id) != expected or len(entries) != len(expected):
+        raise ExportError(
+            f"対応表の組数が部位セットと違います: {len(by_id)} / {len(expected)}"
+        )
+    if record.get("png_count") != len(expected) or record.get("state_count") != len(expected):
+        raise ExportError("set.json の PNG/状態数が部位セットと違います")
+    psd_path = set_dir / str(record.get("psd"))
+    if not psd_path.is_file():
+        raise ExportError(f"PSD がありません: {psd_path.name}")
+    if sha256_file(psd_path) != record.get("psd_sha256"):
+        raise ExportError("PSD の内容が set.json と一致しません")
+    png_dir = set_dir / PNG_DIR
+    actual_pngs = {p.name for p in png_dir.glob("*.png")} if png_dir.is_dir() else set()
+    expected_pngs = {f"{cid}.png" for cid in expected}
+    if actual_pngs != expected_pngs:
+        missing = sorted(expected_pngs - actual_pngs)
+        extra = sorted(actual_pngs - expected_pngs)
+        raise ExportError(f"PNG の欠落/余分があります: 欠落 {missing[:5]} 余分 {extra[:5]}")
+    csv_path = set_dir / "layers.csv"
+    if not csv_path.is_file():
+        raise ExportError("対応表 layers.csv がありません")
+    try:
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as stream:
+            row_list = list(csv.DictReader(stream))
+    except (OSError, KeyError, ValueError) as exc:
+        raise ExportError(f"対応表を読めません: {exc}") from exc
+    seen: set[str] = set()
+    for row in row_list:
+        cid = row.get("combo_id") or ""
+        if cid in seen:
+            raise ExportError(f"layers.csv に重複した組IDがあります: {cid}")
+        if not cid:
+            raise ExportError("layers.csv に組IDのない行があります")
+        seen.add(cid)
+    if seen != expected or len(row_list) != len(expected):
+        raise ExportError(
+            f"layers.csv の組数が部位セットと違います: {len(seen)} / {len(expected)}"
+        )
+    rows = {row["combo_id"]: row for row in row_list}
+    try:
+        psd = PSDImage.open(psd_path)
+    except Exception as exc:
+        raise ExportError(f"PSD を開けません: {exc}") from exc
+    worst = {name: 0 for name in BACKGROUNDS}
+    for cid in sorted(expected):
+        entry = by_id[cid]
+        expected_png_ref = f"{PNG_DIR}/{cid}.png"
+        if entry.get("png") != expected_png_ref:
+            raise ExportError(
+                f"set.json のPNG参照が違います: {cid} "
+                f"{entry.get('png')!r} != {expected_png_ref!r}"
+            )
+        if rows[cid].get("png") != expected_png_ref:
+            raise ExportError(
+                f"layers.csv のPNG参照が違います: {cid} "
+                f"{rows[cid].get('png')!r} != {expected_png_ref!r}"
+            )
+        png_path = set_dir / expected_png_ref
+        if not png_path.is_file():
+            raise ExportError(f"PNG がありません: {cid}")
+        if sha256_file(png_path) != entry.get("png_sha256"):
+            raise ExportError(f"PNG の内容が set.json と一致しません: {cid}")
+        if rows[cid].get("visible_layers") != "|".join(entry.get("visible_layers", [])):
+            raise ExportError(f"対応表の表示レイヤーが set.json と違います: {cid}")
+        expected_img = Image.open(png_path).convert("RGBA")
+        try:
+            rendered = _render_from_table(psd, record, entry.get("visible_layers", []))
+        except Exception as exc:
+            raise ExportError(f"対応表から状態を再現できません: {cid}: {exc}") from exc
+        diff = max_diff_on_backgrounds(rendered, expected_img)
+        for name, value in diff.items():
+            worst[name] = max(worst[name], value)
+        if max(diff.values()) > MAX_CHANNEL_DIFF:
+            raise ExportError(
+                f"対応表の表示レイヤーと PNG が一致しません: {cid} {diff}"
+            )
+    if any(worst.values()):
+        # 1/255 is allowed, but this is worth recording; zero is the sample target.
+        pass
+    return record
+
+
+def export_set(
+    project: str | Path,
+    run_id: str,
+    partset_path: str | Path,
+    parts_path: str | Path | None = None,
+    set_id: str | None = None,
+    stop_after: str | None = None,
+    command: str | None = None,
+) -> ExportResult:
+    project = Path(project).resolve()
+    validate_id(run_id, "run ID")
+    partset_path = Path(partset_path)
+    sets_dir = project / SETS_DIR
+    with ProjectLock(project):
+        combos, reviews, partset, parts, parts_path = _load_inputs(
+            project, run_id, partset_path, Path(parts_path) if parts_path else None
+        )
+        try:
+            assets, _ = load_reviewed_assets(parts_path, partset)
+            current_snapshot = _current_snapshot(partset, parts, parts_path)
+            current_fps = {
+                partset.combo_id(selection): combo_fingerprint(
+                    partset, current_snapshot, selection
+                )
+                for selection in partset.combinations()
+            }
+            _accepted_gate(partset, combos, reviews, current_fps)
+            assets.check(partset)
+        except ExportError:
+            raise
+        except (OSError, ValueError, KeyError) as exc:
+            raise ExportError(f"素材が欠損しています: {exc}") from exc
+        decisions = [
+            (cid, d.status, d.combo_fingerprint or "", d.reason)
+            for cid, d in sorted(reviews.decisions.items())
+            if cid in combos.combos
+        ]
+        set_fingerprint = fingerprint(
+            PIPELINE_VERSION, SET_VERSION,
+            sha256_file(partset_path), sha256_file(parts_path),
+            sorted(current_fps.items()),
+            combos.fingerprint, combos.verification.model_dump(mode="json"),
+            decisions,
+        )
+        set_id = set_id or f"{partset.set_id}-{set_fingerprint[:12]}"
+        validate_id(set_id, "set ID")
+        final_dir = sets_dir / set_id
+        sets_dir.mkdir(parents=True, exist_ok=True)
+        if final_dir.exists():
+            record = None
+            record_path = final_dir / SET_RECORD
+            if record_path.is_file():
+                try:
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    record = None
+            if record is not None and record.get("set_fingerprint") == set_fingerprint:
+                try:
+                    record = _validate_existing_set(final_dir, set_id, partset, assets)
+                except ExportError as exc:
+                    raise ExportError(
+                        f"既存セットが不正なため再利用できません（上書きしません）: {exc}"
+                    ) from exc
+                return ExportResult(set_id, final_dir, record, True)
+            raise ExportError(f"出力先が衝突しています（既存セットは保持）: {final_dir}")
+        temp_dir = Path(tempfile.mkdtemp(prefix=f".{set_id}.", dir=sets_dir))
+        try:
+            psd_path = temp_dir / PSD_NAME
+            write_psd(psd_path, partset, assets)
+            if stop_after == "psd":
+                raise ExportInterrupted("PSD 書き込み後の中断テスト")
+            png_hashes: dict[str, str] = {}
+            for selection in partset.combinations():
+                cid = partset.combo_id(selection)
+                image = compose(partset, assets, selection)
+                png_hashes[cid] = _write_png(image, temp_dir / PNG_DIR / f"{cid}.png")
+            if stop_after == "png":
+                raise ExportInterrupted("PNG 書き込み後の中断テスト")
+            checks = inspect_psd(psd_path, partset, assets)
+            failed = [f"{c.name}: {c.detail}" for c in checks if not c.ok]
+            if failed:
+                raise ExportError("PSD 検品に失敗: " + "; ".join(failed))
+            record = _build_record(
+                partset, combos, reviews, set_id, set_fingerprint,
+                png_hashes, sha256_file(psd_path), checks,
+                {name: 0 for name in BACKGROUNDS}, len(png_hashes),
+            )
+            psd = PSDImage.open(psd_path)
+            max_diff: dict[str, int] = {name: 0 for name in BACKGROUNDS}
+            bad: list[str] = []
+            for entry in record["combos"]:
+                cid = entry["combo_id"]
+                expected = Image.open(temp_dir / entry["png"]).convert("RGBA")
+                rendered = _render_from_table(psd, record, entry["visible_layers"])
+                diff = max_diff_on_backgrounds(rendered, expected)
+                for name, value in diff.items():
+                    max_diff[name] = max(max_diff[name], value)
+                if max(diff.values()) > MAX_CHANNEL_DIFF:
+                    bad.append(f"{cid} {diff}")
+            if bad:
+                raise ExportError(
+                    "PSD 読み戻しと PNG の差が 1/255 を超えました: " + "; ".join(bad[:8])
+                )
+            record["max_rgb_diff"] = max_diff
+            record["state_count"] = len(record["combos"])
+            if stop_after == "verify":
+                raise ExportInterrupted("読み戻し検証後の中断テスト")
+            atomic_write_json(temp_dir / SET_RECORD, record)
+            with (temp_dir / "layers.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["combo_id", "visible_layers", "png"])
+                for entry in record["combos"]:
+                    writer.writerow([entry["combo_id"], "|".join(entry["visible_layers"]), entry["png"]])
+            if stop_after == "set":
+                raise ExportInterrupted("対応表書き込み後の中断テスト")
+            if final_dir.exists():
+                raise ExportError(f"出力先が衝突しています（既存セットは保持）: {final_dir}")
+            os.replace(temp_dir, final_dir)
+            return ExportResult(set_id, final_dir, record, False)
+        except Exception:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(prog="python -m tachiemaker.cli export")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--run-id", default="review")
+    parser.add_argument("--partset", required=True)
+    parser.add_argument("--parts", default=None)
+    parser.add_argument("--set-id", default=None)
+    parser.add_argument("--stop-after", choices=("psd", "png", "verify", "set"), default=None)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    command = "python -m tachiemaker.cli export " + " ".join(argv)
+    try:
+        result = export_set(
+            args.project, args.run_id, args.partset, args.parts,
+            args.set_id, args.stop_after, command,
+        )
+    except ExportError as exc:
+        print(f"書き出しできません: {exc}", file=sys.stderr)
+        return 1
+    except ExportInterrupted as exc:
+        print(f"中断しました（完成セットは未確定）: {exc}", file=sys.stderr)
+        return 2
+    except ProjectBusyError as exc:
+        print(f"実行中です: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps(result.record, ensure_ascii=False, indent=2))
+        return 0
+    print(f"set: {result.set_id} -> {result.set_dir}")
+    print(f"再利用: {'はい' if result.reused else 'いいえ'}")
+    print(f"PSD: {result.set_dir / PSD_NAME}")
+    print(f"PNG: {result.record['png_count']} 枚")
+    print(f"状態数: {result.record['state_count']}")
+    print(f"最大RGB差: {result.record['max_rgb_diff']}")
+    print(f"対応表: {result.set_dir / 'layers.csv'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

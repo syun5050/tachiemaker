@@ -1,0 +1,51 @@
+schema_version: 1
+character_id: sora
+trigger: sorachar
+identity: short navy bob, amber eyes, brass star pin on her left collar
+outfit: ivory jacket with two dark buttons
+framing: one full-body figure, front view, both feet visible, level camera, plain gray background
+style: flat cel shading, clean dark outlines
+negative: cropped feet, extra people, text, watermark
+canvas:
+  width: 832
+  height: 1216
+anchor:
+  x: 416
+  y: 1152
+default_parts:
+  body: standard
+  left_arm: down
+  right_arm: down
+  face: neutral
+  ornament: none
+poses:
+  idle:
+    prompt: standing upright, arms relaxed
+    seed: 4137
+    base_expression: neutral
+  wave:
+    prompt: standing upright, waving with her right hand
+    seed: 8231
+    base_expression: neutral
+expressions:
+  neutral:
+    label: 通常
+    prompt: relaxed eyebrows and closed mouth
+  smile:
+    label: 笑顔
+    prompt: cheerful eyes and a small open smile
+generation:
+  mode: local
+  base:
+    repo: OpenMOSS-Team/MOSS-Image-Base
+    revision: 0123456789abcdef0123456789abcdef01234567
+  lora:
+    name: sorachar-v1
+    path: loras/char.safetensors
+    sha256: 9d9b0743cf09ddd41e503f51656316238eb4878c398d92ceb70e49786487bc27
+    strength: 1.0
+  inference:
+    steps: 50
+    cfg: 3.0
+    shift: 5.0
+    sampler: euler

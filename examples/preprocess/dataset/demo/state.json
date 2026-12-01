@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "job_id": "prepare:demo",
+  "kind": "prepare",
+  "command": "python -m tachiemaker.prepare --project examples/preprocess --dataset-id demo --trigger demochar --background #fff6e0",
+  "pid": 7504,
+  "status": "completed",
+  "created_at": "2026-11-28T07:40:04+00:00",
+  "updated_at": "2026-11-28T08:42:25+00:00",
+  "started_at": "2026-11-28T08:42:25+00:00",
+  "finished_at": "2026-11-28T08:42:25+00:00",
+  "input_hash": "a1c3fdfb4344160a3e1ee9db9b621ff7d1d75db7677702c258618c6a4e900da9",
+  "settings_hash": "a4921040070c0f2caa1b6b5259dcfc83a3f06d9bd11fd30e04d5cfdf2b15074f",
+  "stages": {
+    "convert": {
+      "status": "completed",
+      "input_hash": "40bffa1f455fab55f9e9fb24067dc72b334007a5dfdf2188d6a04a4a564f3d14",
+      "settings_hash": "0f346fb4feac775ea202b7c69c897a0c16aac16688f6bcc83a2731deeb5d1378",
+      "started_at": "2026-11-28T08:42:24+00:00",
+      "finished_at": "2026-11-28T08:42:25+00:00",
+      "outputs": [
+        {
+          "path": "provenance.jsonl",
+          "sha256": "3ac68835cca209c6ace1da6ddcac586d92679f9ba361971946c46c500c78cceb",
+          "size": 8865
+        },
+        {
+          "path": "images/figure-palette.png",
+          "sha256": "30fbf53e4edbb4c7641e57ad495a7f65ce8b24ebaf1c490195b0a90da7d16bad",
+          "size": 104538
+        },
+        {
+          "path": "images/portrait.png",
+          "sha256": "b35c135aeeb978ee03c9634204ad9907adbb9b0464b1caaeb3b3f66c9c702ef1",
+          "size": 181461
+        }
+      ],
+      "absent": [],
+      "error": null
+    },
+    "prepare": {
+      "status": "completed",
+      "input_hash": "5d4533b96230debdd4ac15c97daa4dad36bf928981812bd84bdce711e827a68f",
+      "settings_hash": "1cb5e3e42ff276de1ceb1bba2b97f62a3e3db006f2f6b3bc0508930022932c31",
+      "started_at": "2026-11-28T08:42:25+00:00",
+      "finished_at": "2026-11-28T08:42:25+00:00",
+      "outputs": [
+        {
+          "path": "provenance.jsonl",
+          "sha256": "3ac68835cca209c6ace1da6ddcac586d92679f9ba361971946c46c500c78cceb",
+          "size": 8865
+        },
+        {
+          "path": "train.jsonl",
+          "sha256": "45d1ad794674803699eb30e5896e9a51e41add01e1441511d00be1c6bf1789ac",
+          "size": 107
+        },
+        {
+          "path": "training.md",
+          "sha256": "5c00aca8c72d6c1079c6c8b8614d5fe4d42672d514087e4325fbcf7845eb039f",
+          "size": 4822
+        }
+      ],
+      "absent": [],
+      "error": null
+    }
+  }
+}

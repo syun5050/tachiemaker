@@ -1,0 +1,8 @@
+{
+  "official_repo": "OpenMOSS-Team/MOSS-Image-Base",
+  "official_revision": "85975793d8b3d432f1b6e27f352abaa4c2a4c0d3",
+  "repack_repo": "Comfy-Org/MOSS-Image",
+  "repack_revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+  "dit_file": "diffusion_models/moss_image_base_int8_convrot.safetensors",
+  "dit_sha256": "f601c1e1161915fb3fea003da0c1782e374dd960fbb3978bc0e4e3fa1f2d8e6f"
+}

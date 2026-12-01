@@ -1,0 +1,76 @@
+{
+  "set_id": "idle-sleeve-review",
+  "canvas": {
+    "width": 832,
+    "height": 1216
+  },
+  "slots": [
+    {
+      "id": "body",
+      "label": "胴体",
+      "options": [
+        {
+          "id": "standard",
+          "label": "標準"
+        }
+      ],
+      "default": "standard"
+    },
+    {
+      "id": "left_arm",
+      "label": "左腕",
+      "options": [
+        {
+          "id": "down",
+          "label": "下ろす"
+        }
+      ],
+      "default": "down"
+    },
+    {
+      "id": "right_arm",
+      "label": "右腕",
+      "options": [
+        {
+          "id": "down",
+          "label": "下ろす"
+        }
+      ],
+      "default": "down"
+    },
+    {
+      "id": "face",
+      "label": "顔",
+      "options": [
+        {
+          "id": "neutral",
+          "label": "通常"
+        }
+      ],
+      "default": "neutral"
+    },
+    {
+      "id": "ornament",
+      "label": "髪飾り",
+      "options": [
+        {
+          "id": "none",
+          "label": "なし"
+        },
+        {
+          "id": "pin",
+          "label": "星ピン"
+        }
+      ],
+      "default": "none"
+    }
+  ],
+  "fixed": [],
+  "draw_order": [
+    "body",
+    "left_arm",
+    "right_arm",
+    "face",
+    "ornament"
+  ]
+}

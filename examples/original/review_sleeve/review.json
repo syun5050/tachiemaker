@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "partset": "review_sleeve/partset.json",
+  "references": {
+    "canvas": [
+      832,
+      1216
+    ],
+    "ground": [
+      416,
+      1130
+    ],
+    "neck": [
+      416,
+      430
+    ],
+    "shoulders": {
+      "left": [
+        545,
+        470
+      ],
+      "right": [
+        287,
+        470
+      ]
+    },
+    "face": [
+      416,
+      300
+    ],
+    "ornament": [
+      470,
+      200
+    ]
+  },
+  "fixed": {},
+  "options": [
+    {
+      "slot": "body",
+      "option": "standard",
+      "image": "runs/demo/matte/idle__neutral.png"
+    },
+    {
+      "slot": "left_arm",
+      "option": "down",
+      "source": "imports/full/idle__neutral.png",
+      "mask": "review_sleeve/masks/left_arm_base.png",
+      "mask_correction": "review_sleeve/masks/left_arm_correction.png",
+      "anchor": {
+        "source": [
+          0,
+          0
+        ],
+        "canvas": [
+          0,
+          0
+        ]
+      },
+      "note": "袖は要修正: matte のマスクに白い袖を追加"
+    },
+    {
+      "slot": "right_arm",
+      "option": "down",
+      "source": "imports/full/idle__neutral.png",
+      "mask": "review_sleeve/masks/right_arm_base.png",
+      "mask_correction": "review_sleeve/masks/right_arm_correction.png",
+      "anchor": {
+        "source": [
+          0,
+          0
+        ],
+        "canvas": [
+          0,
+          0
+        ]
+      },
+      "note": "袖は要修正: matte のマスクに白い袖を追加"
+    },
+    {
+      "slot": "face",
+      "option": "neutral",
+      "image": "review_sleeve/assets/face_neutral.png"
+    },
+    {
+      "slot": "ornament",
+      "option": "pin",
+      "image": "review_sleeve/assets/ornament_pin.png"
+    }
+  ]
+}

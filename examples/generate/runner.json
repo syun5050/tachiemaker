@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "repo": "KohakuBlueleaf/KohakuMossTrainer",
+  "commit": "89abcdef0123456789abcdef0123456789abcdef",
+  "input_schema": "kohakumoss/sample-v1",
+  "base_repo": "OpenMOSS-Team/MOSS-Image-Base",
+  "base_revision": "0123456789abcdef0123456789abcdef01234567",
+  "cwd": ".",
+  "command": [
+    "{python}",
+    "fake_runner.py",
+    "--input",
+    "{input}",
+    "--output-dir",
+    "{output}",
+    "--log",
+    "{log}",
+    "--runner-commit",
+    "89abcdef0123456789abcdef0123456789abcdef"
+  ]
+}

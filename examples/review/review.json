@@ -1,0 +1,155 @@
+{
+  "schema": 1,
+  "partset": "partset.json",
+  "references": {
+    "canvas": [
+      320,
+      480
+    ],
+    "ground": [
+      160,
+      470
+    ],
+    "neck": [
+      160,
+      208
+    ],
+    "shoulders": {
+      "left": [
+        208,
+        214
+      ],
+      "right": [
+        112,
+        214
+      ]
+    },
+    "face": [
+      160,
+      118
+    ],
+    "ornament": [
+      193,
+      85
+    ]
+  },
+  "fixed": {
+    "back-hair": {
+      "image": "assets/back_hair.png"
+    },
+    "bangs": {
+      "image": "assets/bangs.png"
+    },
+    "guides": {
+      "image": "assets/guides.png"
+    }
+  },
+  "options": [
+    {
+      "slot": "body",
+      "option": "standard",
+      "image": "assets/body.png"
+    },
+    {
+      "slot": "body",
+      "option": "vest",
+      "image": "assets/body_vest.png"
+    },
+    {
+      "slot": "left_arm",
+      "option": "down",
+      "image": "assets/left_arm_down.png"
+    },
+    {
+      "slot": "left_arm",
+      "option": "hand-on",
+      "image": "assets/left_arm_hand_on.png"
+    },
+    {
+      "slot": "right_arm",
+      "option": "down",
+      "image": "assets/right_arm_down.png"
+    },
+    {
+      "slot": "right_arm",
+      "option": "up",
+      "source": "candidates/wave-smile.png",
+      "mask": "masks/right_arm_up.png",
+      "anchor": {
+        "source": [
+          112,
+          214
+        ],
+        "canvas": [
+          112,
+          214
+        ]
+      }
+    },
+    {
+      "slot": "face",
+      "option": "neutral",
+      "source": "candidates/idle.png",
+      "mask": "masks/face_base.png",
+      "anchor": {
+        "source": [
+          160,
+          208
+        ],
+        "canvas": [
+          160,
+          208
+        ]
+      }
+    },
+    {
+      "slot": "ornament",
+      "option": "pin",
+      "image": "assets/pin.png"
+    }
+  ],
+  "face": {
+    "base": "neutral",
+    "base_mask": "masks/face_base.png",
+    "base_points": [
+      [
+        140,
+        126
+      ],
+      [
+        180,
+        126
+      ]
+    ],
+    "expressions": {
+      "smile": {
+        "source": "candidates/wave-smile.png",
+        "mask": "masks/face_features.png",
+        "points": [
+          [
+            140,
+            126
+          ],
+          [
+            180,
+            126
+          ]
+        ]
+      },
+      "surprise": {
+        "source": "candidates/wave-surprise.png",
+        "mask": "masks/face_features.png",
+        "points": [
+          [
+            140,
+            126
+          ],
+          [
+            180,
+            126
+          ]
+        ]
+      }
+    }
+  }
+}
