@@ -1,0 +1,157 @@
+{
+  "note": "node_id / input_name for each injectable field (edit these in the API JSON).",
+  "workflows": {
+    "moss_edit_api.json": {
+      "prompt": {
+        "node_id": "7",
+        "input_name": "prompt"
+      },
+      "negative": {
+        "node_id": "8",
+        "input_name": "prompt"
+      },
+      "seed": {
+        "node_id": "10",
+        "input_name": "seed"
+      },
+      "lora_name": {
+        "node_id": "5",
+        "input_name": "lora_name"
+      },
+      "strength": {
+        "node_id": "5",
+        "input_name": [
+          "strength_model",
+          "strength_clip"
+        ]
+      },
+      "image": {
+        "node_id": "12",
+        "input_name": "image"
+      },
+      "mask": {
+        "node_id": "13",
+        "input_name": "image",
+        "note": "LoadImageMask channel=red"
+      },
+      "batch": {
+        "node_id": null,
+        "input_name": null,
+        "note": "single image; node 9 batch_size fixed at 1"
+      }
+    },
+    "sdxl_edit_api.json": {
+      "prompt": {
+        "node_id": "3",
+        "input_name": "text"
+      },
+      "negative": {
+        "node_id": "4",
+        "input_name": "text"
+      },
+      "seed": {
+        "node_id": "8",
+        "input_name": "seed"
+      },
+      "lora_name": {
+        "node_id": "2",
+        "input_name": "lora_name"
+      },
+      "strength": {
+        "node_id": "2",
+        "input_name": [
+          "strength_model",
+          "strength_clip"
+        ]
+      },
+      "image": {
+        "node_id": "5",
+        "input_name": "image"
+      },
+      "mask": {
+        "node_id": "6",
+        "input_name": "image",
+        "note": "LoadImageMask channel=red"
+      },
+      "batch": {
+        "node_id": null,
+        "input_name": null,
+        "note": "single image"
+      }
+    },
+    "moss_base_api.json": {
+      "prompt": {
+        "node_id": "6",
+        "input_name": "text"
+      },
+      "negative": {
+        "node_id": "7",
+        "input_name": "text"
+      },
+      "seed": {
+        "node_id": "9",
+        "input_name": "seed"
+      },
+      "lora_name": {
+        "node_id": "4",
+        "input_name": "lora_name"
+      },
+      "strength": {
+        "node_id": "4",
+        "input_name": [
+          "strength_model",
+          "strength_clip"
+        ]
+      },
+      "image": {
+        "node_id": null,
+        "input_name": null
+      },
+      "mask": {
+        "node_id": null,
+        "input_name": null
+      },
+      "batch": {
+        "node_id": "8",
+        "input_name": "batch_size"
+      }
+    },
+    "sdxl_base_api.json": {
+      "prompt": {
+        "node_id": "3",
+        "input_name": "text"
+      },
+      "negative": {
+        "node_id": "4",
+        "input_name": "text"
+      },
+      "seed": {
+        "node_id": "6",
+        "input_name": "seed"
+      },
+      "lora_name": {
+        "node_id": "2",
+        "input_name": "lora_name"
+      },
+      "strength": {
+        "node_id": "2",
+        "input_name": [
+          "strength_model",
+          "strength_clip"
+        ]
+      },
+      "image": {
+        "node_id": null,
+        "input_name": null
+      },
+      "mask": {
+        "node_id": null,
+        "input_name": null
+      },
+      "batch": {
+        "node_id": "5",
+        "input_name": "batch_size"
+      }
+    }
+  }
+}

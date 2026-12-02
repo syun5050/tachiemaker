@@ -11,16 +11,16 @@ v1.0 · 2026-12-01 · [要件](requirements.md) · [設計](design.md)
 
 ## 1 日目 12/1（火）
 
-- [ ] 1. [Kiro] P0 Kiro の steering を作る
+- [x] 1. [Kiro] P0 Kiro の steering を作る
   - `.kiro/steering/` に product.md（目的・4 要件）、tech.md（Python 3.11、Gradio、psd-tools==1.27.0 固定、Pillow/NumPy、ONNX Runtime）、structure.md（design.md のモジュール構成）。
   - 完了: Kiro が steering を読んで以降のタスクを進められる。待たずに着手可。
 
-- [ ] 2. [Kiro] P0 プロジェクト設定とスロットの一般化
+- [x] 2. [Kiro] P0 プロジェクト設定とスロットの一般化
   - project.py を新設。project.yaml（canvas・backend・style・feather_px・slots）を読み書き。スロットは任意個、既定は 右腕・左腕・表情・足・小物。各スロットに既定バリエーション「基準絵のまま」を自動で持たせる。ID 検証は既存 schema.py を流用。
   - 完了: 設定の往復、ID 不正・重複の拒否、既定バリエーションの自動追加のテストが通る。待たずに着手可。
   - _要件: R2.1, R2.4, R7.2_
 
-- [ ] 3. [Kiro] P0 合成コア（compose.py）
+- [x] 3. [Kiro] P0 合成コア（compose.py）
   - 内側ぼかし `m = min(mask, blur(mask, r))`、貼り戻し、スロット範囲、重なり検査、レイヤー作成（R_s 内のみ）、くり抜いた土台、組み合わせ合成、アルファの式（design.md）。
   - 完了: マスク外バイト一致、重なり検出（画素数と位置）、「土台＋各スロット既定」＝基準絵 のテストが通る。待たずに着手可。
   - _要件: R2.3, R3.2, R5.1, R5.2_
@@ -34,12 +34,12 @@ v1.0 · 2026-12-01 · [要件](requirements.md) · [設計](design.md)
 
 ## 2 日目 12/2（水）
 
-- [ ] 6. [Kiro] P0 バックエンド IF とモック
+- [x] 6. [Kiro] P0 バックエンド IF とモック
   - backends/base.py（EditBackend）、backends/mock.py（決定的なダミー描き直し）。
   - 完了: モックで描き直し → 貼り戻し → 採用 がテストで通る。待たずに着手可。
   - _要件: R3.1, R3.3, R3.5, R7.3_
 
-- [ ] 7. [Kiro] P0 PSD 書き出しの一般化
+- [x] 7. [Kiro] P0 PSD 書き出しの一般化
   - 既存 export.py / sets.py を任意スロット・「土台＋各グループ 1 枚表示」に改修。manifest.json に LoRA 名・強度を追加。読み戻し比較（既存）を全組に適用。combos.py の全組チェックを新しい保証に置き換える。
   - 完了: 見本で 3 スロット × 2〜3 案の全組が読み戻し差 1/255 以内。重なりがあれば書き出しが止まる。待たずに着手可。
   - _要件: R6.1, R6.2, R6.3, R5.2_
@@ -56,7 +56,7 @@ v1.0 · 2026-12-01 · [要件](requirements.md) · [設計](design.md)
 
 ## 3 日目 12/3（木）
 
-- [ ] 11. [Kiro] P0 Web UI（Gradio、4 タブ）
+- [x] 11. [Kiro] P0 Web UI（Gradio、4 タブ）
   - 基準絵／パーツ作成（マスク描画・候補・採用）／組み合わせ（即時プレビュー・全組チェック）／書き出し。モックで最後まで操作できること。12/2 夜から着手可。
   - _要件: R7.1, R7.2, R7.3, R1.1, R1.3, R2.2, R4.1, R5.1_
 

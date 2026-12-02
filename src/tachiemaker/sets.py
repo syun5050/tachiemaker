@@ -538,3 +538,117 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# =============================================================================
+# v1.0 export (task 7): any slots, "hollowed base + one visible layer per group"
+# =============================================================================
+def build_export_spec(folder: str | Path, project) -> "ExportSpec":
+    """Build layers (stops on overlap), then collect them into an ExportSpec."""
+    from . import compose as cp
+    from . import parts as pt
+    from .export import ExportSpec, SlotSpec, VariantSpec
+
+    folder = Path(folder)
+    ranges = pt.rebuild_layers(folder, project)  # raises OverlapError
+    base = pt.load_base(folder)
+    hollow = cp.to_image(cp.hollow_base(base, ranges))
+    slots = []
+    for s in project.slots:
+        variants = [
+            VariantSpec(v.id, v.label,
+                        Image.open(pt.variant_dir(folder, s.id, v.id) / "layer.png").convert("RGBA"))
+            for v in s.variants
+        ]
+        slots.append(SlotSpec(s.id, s.label, variants, "default"))
+    return ExportSpec((base.shape[1], base.shape[0]), hollow, slots)
+
+
+def _variant_meta(folder: Path, slot_id: str, variant_id: str) -> dict[str, Any]:
+    p = folder / "slots" / slot_id / variant_id / "meta.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+
+
+def build_manifest(folder: Path, project, spec, set_id: str, psd_hash: str, readback) -> dict[str, Any]:
+    from .export import BASE_LAYER_LABEL
+
+    slots = []
+    for s, ss in zip(project.slots, spec.slots):
+        variants = []
+        for v in s.variants:
+            meta = _variant_meta(folder, s.id, v.id)
+            variants.append({
+                "id": v.id, "label": v.label, "layer_name": v.label,
+                "default": v.id == ss.default,
+                "prompt": meta.get("prompt"), "seed": meta.get("seed"),
+                "lora": meta.get("lora"), "lora_strength": meta.get("strength"),
+                "model": meta.get("model"), "workflow": meta.get("workflow"),
+                "backend": meta.get("backend"),
+                "layer_sha256": sha256_file(folder / "slots" / s.id / v.id / "layer.png"),
+            })
+        slots.append({"id": s.id, "label": s.label, "group_name": s.label, "variants": variants})
+    return {
+        "schema": 2, "set_id": set_id, "project": project.name,
+        "canvas": list(spec.canvas), "base_layer": BASE_LAYER_LABEL,
+        "style": {"lora": project.style.lora, "strength": project.style.strength},
+        "slots": slots, "combo_count": readback.states,
+        "psd": PSD_NAME, "psd_sha256": psd_hash,
+        "max_rgb_diff": readback.max_diff,
+        "checks": [{"name": c.name, "ok": bool(c.ok), "detail": c.detail} for c in readback.checks],
+        "created_at": utc_now(),
+    }
+
+
+def export_project(folder: str | Path, project, out_dir: str | Path | None = None) -> ExportResult:
+    """Check, write the PSD, read it back for every combination, write manifest.json.
+
+    Stops (writes nothing final) when ranges overlap or any check fails.
+    The result goes to ``exports/<set_id>/``; an existing identical set is reused.
+    """
+    from . import combos as cb
+    from . import compose as cp
+    from .export import inspect_spec_psd, write_spec_psd
+
+    folder = Path(folder).resolve()
+    report = cb.check_project(folder, project)
+    if not report.ok:
+        raise ExportError("全組チェックに失敗しました: " + "; ".join(
+            f"{i.name}: {i.detail}" for i in report.failed()))
+    with ProjectLock(folder):
+        try:
+            spec = build_export_spec(folder, project)
+        except cp.OverlapError as exc:
+            raise ExportError(str(exc)) from exc
+        fp = fingerprint(
+            PIPELINE_VERSION, "set-v2", project.name,
+            [(s.id, s.label, [(v.id, v.label, sha256_file(folder / "slots" / s.id / v.id / "layer.png"))
+                              for v in s.variants]) for s in project.slots],
+            project.style.model_dump(mode="json"),
+        )
+        set_id = f"set-{fp[:12]}"
+        exports = Path(out_dir) if out_dir else folder / "exports"
+        final_dir = exports / set_id
+        if final_dir.is_dir() and (final_dir / "manifest.json").is_file():
+            record = json.loads((final_dir / "manifest.json").read_text(encoding="utf-8"))
+            return ExportResult(set_id, final_dir, record, True)
+        exports.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix=f".{set_id}.", dir=exports))
+        try:
+            psd_path = write_spec_psd(temp_dir / PSD_NAME, spec)
+            readback = inspect_spec_psd(psd_path, spec)
+            if not readback.ok:
+                raise ExportError("PSD 読み戻しに失敗: " + "; ".join(
+                    f"{c.name}: {c.detail}" for c in readback.checks if not c.ok))
+            record = build_manifest(folder, project, spec, set_id, sha256_file(psd_path), readback)
+            atomic_write_json(temp_dir / "manifest.json", record)
+            os.replace(temp_dir, final_dir)
+            return ExportResult(set_id, final_dir, record, False)
+        except Exception:
+            failed = exports / f".failed-{set_id}"
+            n = 0
+            while failed.exists():
+                n += 1
+                failed = exports / f".failed-{set_id}-{n}"
+            if temp_dir.exists():
+                os.replace(temp_dir, failed)  # keep for inspection; nothing is deleted
+            raise

@@ -21,6 +21,7 @@ tachiemaker = "tachiemaker.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+ui = ["gradio>=4.44"]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -32,3 +33,4 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "--basetemp=.pytest_tmp"

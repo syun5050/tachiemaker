@@ -351,3 +351,213 @@ def combo_renders(path: str | Path, partset: PartSet) -> Iterable[tuple[str, dic
     psd = PSDImage.open(path)
     for sel in partset.combinations():
         yield partset.combo_id(sel), sel, render_psd_state(psd, partset, sel)
+
+
+# =============================================================================
+# v1.0: any number of slots, "hollowed base + one visible layer per group"
+# (task 7). The fixed-5-part API above stays for the legacy modules.
+# =============================================================================
+BASE_LAYER_LABEL = "土台"
+
+
+@dataclass
+class VariantSpec:
+    id: str
+    label: str
+    image: Image.Image  # full-canvas RGBA, pixels only inside the slot range
+
+
+@dataclass
+class SlotSpec:
+    id: str
+    label: str
+    variants: list[VariantSpec]  # first = default; listed top to bottom in the group
+    default: str = "default"
+
+
+@dataclass
+class ExportSpec:
+    canvas: tuple[int, int]
+    base: Image.Image  # base picture with all slot ranges cut out
+    slots: list[SlotSpec]  # top to bottom, as the PSD lists them
+
+    def check(self) -> None:
+        problems: list[str] = []
+        labels = [BASE_LAYER_LABEL] + [s.label for s in self.slots]
+        dup = sorted({x for x in labels if labels.count(x) > 1})
+        if dup:
+            problems.append(f"表示名が重複しています: {dup}")
+        for s in self.slots:
+            ids = [v.id for v in s.variants]
+            if len(ids) != len(set(ids)):
+                problems.append(f"{s.id} のバリエーション ID が重複しています")
+            vl = [v.label for v in s.variants]
+            if len(vl) != len(set(vl)):
+                problems.append(f"{s.id} のバリエーション表示名が重複しています")
+            if s.default not in ids:
+                problems.append(f"{s.id} の既定 '{s.default}' がありません")
+            for v in s.variants:
+                if v.image.size != self.canvas or v.image.mode != "RGBA":
+                    problems.append(f"{s.id}/{v.id} が全キャンバスの RGBA ではありません")
+        if self.base.size != self.canvas or self.base.mode != "RGBA":
+            problems.append("土台が全キャンバスの RGBA ではありません")
+        if problems:
+            raise ValueError("素材の不備: " + "; ".join(problems))
+
+    def selections(self) -> Iterable[dict[str, str]]:
+        import itertools
+
+        pools = [[v.id for v in s.variants] for s in self.slots]
+        for ids in itertools.product(*pools):
+            yield {s.id: i for s, i in zip(self.slots, ids)}
+
+    def combo_count(self) -> int:
+        n = 1
+        for s in self.slots:
+            n *= len(s.variants)
+        return n
+
+    def default_selection(self) -> dict[str, str]:
+        return {s.id: s.default for s in self.slots}
+
+
+def _any_pixel_layer(img: Image.Image, parent, label: str, visible: bool) -> PixelLayer:
+    """Like ``_pixel_layer`` but accepts a fully transparent image (1x1 stand-in)."""
+    bbox = img.getchannel("A").getbbox() or (0, 0, 1, 1)
+    layer = PixelLayer.frompil(img.crop(bbox), parent, name="layer", top=bbox[1], left=bbox[0])
+    _set_name(layer, label)
+    layer.visible = visible
+    return layer
+
+
+def build_spec_psd(spec: ExportSpec) -> PSDImage:
+    spec.check()
+    psd = PSDImage.new("RGBA", spec.canvas, color=(0, 0, 0, 0), depth=8)
+    psd._background_color = None
+    psd._merged_alpha = True
+    _any_pixel_layer(spec.base, psd, BASE_LAYER_LABEL, True)  # bottom
+    for slot in reversed(spec.slots):  # first slot ends up on top
+        group = Group.new(psd, name="group", open_folder=True)
+        _set_name(group, slot.label)
+        for v in reversed(slot.variants):  # first variant listed on top
+            _any_pixel_layer(v.image, group, v.label, v.id == slot.default)
+    return psd
+
+
+def write_spec_psd(path: str | Path, spec: ExportSpec) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    psd = build_spec_psd(spec)
+    fd, tmp = tempfile.mkstemp(prefix=path.stem + ".", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    try:
+        psd.save(tmp, encoding=PSD_NAME_ENCODING)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return path
+
+
+def render_spec_state(psd: PSDImage, spec: ExportSpec, selection: Mapping[str, str]) -> Image.Image:
+    """Toggle visibility like a YMM4 user, then composite the saved layers."""
+    by_label = {layer.name: layer for layer in psd}
+    saved = [(layer, layer.visible) for layer in psd.descendants()]
+    try:
+        for slot in spec.slots:
+            want = next(v.label for v in slot.variants if v.id == selection[slot.id])
+            group = by_label[slot.label]
+            group.visible = True
+            for child in group:
+                child.visible = child.name == want
+        color, _, alpha = _psd_composite(psd, force=True)
+    finally:
+        for layer, vis in saved:
+            layer.visible = vis
+    rgba = np.concatenate([np.where(alpha > 0, color, 0.0), alpha], axis=2)
+    return Image.fromarray(np.rint(np.clip(rgba, 0.0, 1.0) * 255.0).astype(np.uint8), "RGBA")
+
+
+def reference_state(spec: ExportSpec, selection: Mapping[str, str]) -> Image.Image:
+    """The expected picture: base plus the chosen layer of every slot, "over" blending."""
+    images = [spec.base]
+    for slot in reversed(spec.slots):  # bottom to top
+        images.append(next(v.image for v in slot.variants if v.id == selection[slot.id]))
+    color, alpha = _compose_float(images, spec.canvas)
+    straight = np.divide(color, alpha, out=np.zeros_like(color), where=alpha > 0)
+    rgba = np.concatenate([straight, alpha], axis=2)
+    return Image.fromarray(np.rint(rgba * 255.0).astype(np.uint8), "RGBA")
+
+
+@dataclass
+class ReadbackResult:
+    checks: list[Check]
+    states: int
+    max_diff: dict[str, int]
+    failures: list[str]
+
+    @property
+    def ok(self) -> bool:
+        return all(c.ok for c in self.checks)
+
+
+def inspect_spec_psd(path: str | Path, spec: ExportSpec) -> ReadbackResult:
+    """Structure, initial display, transparency and every combination vs the reference."""
+    checks: list[Check] = []
+    psd = PSDImage.open(path)
+    size = spec.canvas
+    layer_count = psd._record.layer_and_mask_information.layer_info.layer_count
+    ok = psd.color_mode == 3 and psd.depth == 8 and psd.size == size and layer_count < 0
+    checks.append(Check("形式", ok, f"RGB 8bit {psd.size} 統合画像の透過={'あり' if layer_count < 0 else 'なし'}"))
+
+    expected = [(s.label, [v.label for v in s.variants]) for s in spec.slots]
+    actual = [(l.name, [c.name for c in reversed(list(l))])
+              for l in reversed(list(psd)) if l.is_group()]
+    top_names = [l.name for l in psd]
+    base_ok = top_names[:1] == [BASE_LAYER_LABEL]
+    nested = [c.name for g in psd if g.is_group() for c in g if c.is_group()]
+    plain = all(
+        l.blend_mode in (BlendMode.NORMAL, BlendMode.PASS_THROUGH) and l.opacity == 255
+        and not l.clipping and not l.has_mask()
+        for l in psd.descendants()
+    )
+    checks.append(Check("階層", actual == expected and base_ok and not nested and plain,
+                        f"土台 + {[a for a, _ in actual]}"))
+
+    problems = []
+    groups = {l.name: l for l in psd if l.is_group()}
+    for s in spec.slots:
+        g = groups.get(s.label)
+        if g is None:
+            problems.append(f"{s.label} がない")
+            continue
+        shown = [c.name for c in g if c.visible]
+        want = [next(v.label for v in s.variants if v.id == s.default)]
+        if shown != want or not g.visible:
+            problems.append(f"{s.label}: 表示 {shown}、期待 {want}")
+    base_layer = next((l for l in psd if l.name == BASE_LAYER_LABEL), None)
+    if base_layer is None or not base_layer.visible:
+        problems.append("土台が表示されていない")
+    checks.append(Check("初期表示と 1 グループ 1 枚", not problems, "; ".join(problems) or "各グループ既定の 1 枚だけ表示"))
+
+    problems = []
+    for layer in psd.descendants():
+        if layer.is_group():
+            continue
+        if ChannelID.TRANSPARENCY_MASK not in [c.id for c in layer._record.channel_info]:
+            problems.append(f"{layer.name}: 透過チャンネルなし")
+    checks.append(Check("透過", not problems, "; ".join(problems) or "全層に透過チャンネルあり"))
+
+    worst = {name: 0 for name in BACKGROUNDS}
+    failures: list[str] = []
+    n = 0
+    for sel in spec.selections():
+        n += 1
+        d = max_diff_on_backgrounds(render_spec_state(psd, spec, sel), reference_state(spec, sel))
+        for k, v in d.items():
+            worst[k] = max(worst[k], v)
+        if max(d.values()) > MAX_CHANNEL_DIFF:
+            failures.append("__".join(sel[s.id] for s in spec.slots) + f" {d}")
+    checks.append(Check(f"全 {n} 組の読み戻し", not failures,
+                        "; ".join(failures[:8]) or f"PSD から合成した画像と参照の最大差 {worst}（白・黒背景）"))
+    return ReadbackResult(checks, n, worst, failures)

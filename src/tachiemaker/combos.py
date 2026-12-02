@@ -432,3 +432,116 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# =============================================================================
+# v1.0 all-combination check (task 7). Replaces the old pairwise check with the
+# new guarantees: ranges do not overlap, the outside of every mask equals the
+# base, and every combination composes exactly.
+# =============================================================================
+@dataclass
+class CheckItem:
+    name: str
+    ok: bool
+    detail: str
+
+
+@dataclass
+class ProjectCheck:
+    items: list[CheckItem]
+    combinations: int
+    overlaps: list[Any]  # compose.Overlap
+
+    @property
+    def ok(self) -> bool:
+        return all(i.ok for i in self.items)
+
+    def failed(self) -> list[CheckItem]:
+        return [i for i in self.items if not i.ok]
+
+
+def check_project(folder, project) -> ProjectCheck:
+    """R5.2: stale base, sizes, range overlaps, outside-of-mask identity, all combinations."""
+    from . import compose as cp
+    from . import parts as pt
+
+    folder = Path(folder)
+    items: list[CheckItem] = []
+    try:
+        base = pt.load_base(folder)
+    except pt.PartsError as exc:
+        return ProjectCheck([CheckItem("基準絵", False, str(exc))], 0, [])
+    h, w = base.shape[:2]
+    items.append(CheckItem("基準絵の寸法", (w, h) == (project.canvas.width, project.canvas.height),
+                           f"{w}x{h}"))
+    stale = pt.stale_variants(folder)
+    items.append(CheckItem("基準絵の差し替え", not stale,
+                           ("基準絵を差し替えたので作り直しが必要: " + ", ".join(stale)) if stale
+                           else "問題なし"))
+
+    problems: list[str] = []
+    masks: dict[tuple[str, str], Any] = {}
+    fulls: dict[tuple[str, str], Any] = {}
+    for s in project.slots:
+        for v in s.variants:
+            if v.id == "default":
+                continue
+            vdir = pt.variant_dir(folder, s.id, v.id)
+            try:
+                m = cp.to_mask(Image.open(vdir / "mask.png"))
+                f = cp.to_rgba(Image.open(vdir / "full.png"))
+            except OSError as exc:
+                problems.append(f"{s.id}/{v.id}: {exc}")
+                continue
+            if m.shape != (h, w) or f.shape[:2] != (h, w):
+                problems.append(f"{s.id}/{v.id}: 寸法が基準絵と違います")
+                continue
+            masks[(s.id, v.id)], fulls[(s.id, v.id)] = m, f
+    items.append(CheckItem("寸法", not problems, "; ".join(problems) or f"バリエーション {len(masks)} 件"))
+    if problems:
+        return ProjectCheck(items, 0, [])
+
+    ranges = {
+        s.id: cp.slot_range([m for (sid, _), m in masks.items() if sid == s.id], (h, w))
+        for s in project.slots
+    }
+    overlaps = cp.find_overlaps(ranges)
+    items.append(CheckItem("スロット範囲の重なり", not overlaps,
+                           "; ".join(o.describe() for o in overlaps) or "重なりなし"))
+
+    bad = [f"{sid}/{vid}" for (sid, vid), m in masks.items()
+           if not cp.outside_identical(fulls[(sid, vid)], base, m)]
+    items.append(CheckItem("マスク外の一致", not bad,
+                           "基準絵と違う: " + ", ".join(bad) if bad else f"{len(masks)} 件すべてバイト一致"))
+
+    total = 1
+    for s in project.slots:
+        total *= len(s.variants)
+    if overlaps:
+        items.append(CheckItem("全組の合成", False, "重なりがあるため合成できません"))
+        return ProjectCheck(items, total, overlaps)
+
+    hollow = cp.hollow_base(base, ranges)
+    layers = {
+        s.id: {
+            v.id: cp.make_layer(base if v.id == "default" else fulls[(s.id, v.id)], ranges[s.id])
+            for v in s.variants
+        }
+        for s in project.slots
+    }
+    cut = np.zeros((h, w), dtype=bool)
+    for r in ranges.values():
+        cut |= r
+    fails: list[str] = []
+    n = 0
+    pools = [[v.id for v in s.variants] for s in project.slots]
+    for ids in itertools.product(*pools):
+        n += 1
+        sel = {s.id: i for s, i in zip(project.slots, ids)}
+        out = cp.compose_combination(hollow, ranges, {sid: layers[sid][vid] for sid, vid in sel.items()})
+        if out[~cut].tobytes() != base[~cut].tobytes():
+            fails.append("__".join(ids))
+    items.append(CheckItem(f"全 {n} 組の合成", not fails,
+                           ("基準絵の範囲外が変わる組: " + ", ".join(fails[:8])) if fails
+                           else "どの組でも範囲外は基準絵と一致"))
+    return ProjectCheck(items, n, overlaps)

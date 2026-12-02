@@ -17,9 +17,14 @@ build/
 dist/
 
 # Python caches
+.cache/
+~/.cache/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.pytest_tmp/
+pytest-of-*/
+.ui_demo/
 .mypy_cache/
 .ruff_cache/
 .coverage
@@ -39,3 +44,10 @@ models/
 examples/**/runs/
 examples/review_export/
 *.log
+
+# Generated UI and test/install workspaces
+/gradio/
+/fake-no-git-*/
+/pip-*/
+/tachie-transfer-*/
+/tmp*
