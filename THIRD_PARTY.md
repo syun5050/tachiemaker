@@ -22,6 +22,37 @@ the SHA-256 before creating a CPU-only ONNX Runtime session.
 - Licence: MIT.
 - Source: https://github.com/microsoft/onnxruntime
 
+## MOSS-Image-SFT (OpenMOSS)
+
+- Purpose: the base model of the bundled ComfyUI workflows
+  (src/tachiemaker/backends/workflows/moss_edit_api.json, moss_base_api.json).
+- File name expected by the workflows: moss_image_sft_int8_convrot.safetensors
+- Original model: https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT
+- int8 file used by the workflows: https://huggingface.co/Comfy-Org/MOSS-Image
+  (moss_image_sft_int8_convrot.safetensors, Apache-2.0)
+- Licence: Apache-2.0
+- The weights are not included in this repository. They are loaded by the
+  user's own ComfyUI server.
+
+## chinoll/Moss-Image-Edit (image-edit LoRA)
+
+- Purpose: lets MOSS-Image redraw an input picture (used by moss_edit_api.json).
+- Repository: https://huggingface.co/chinoll/Moss-Image-Edit
+- File name expected by the workflow: moss_image_edit_lora_rank_64_bf16.safetensors
+- Licence: the code is GPLv3. The repository does not state a licence for the
+  weights.
+- The weights are not included in this repository, and no code from that
+  repository is copied here. Tachiemaker only sends the file name to the
+  user's own ComfyUI server. Check the source's terms before using or
+  redistributing the weights.
+
+## Other models named in the bundled workflows
+
+The workflows also name a text encoder (qwen3.5_9b_w4a8_gptq.safetensors), a
+VAE (flux2-vae_small.safetensors) and an optional style LoRA slot. None of
+these files is included in this repository; obtain them from their sources
+and follow their terms.
+
 ## Original sample assets
 
 The portrait at examples/original/imports/full/idle__neutral.png and the

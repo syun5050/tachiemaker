@@ -157,6 +157,7 @@ class Workspace:
         trial = self.project.model_copy(update={"backend": new_cfg})
         backend = make_backend(trial, self.folder)
         backend.ping()  # type: ignore[attr-defined]
+        backend.preflight()  # type: ignore[attr-defined]  # missing nodes/models: refuse now, not at redraw
         loras = backend.list_loras()
         self.set_backend(backend, kind="comfyui", url=new_cfg.url)
         return f"バックエンド: ComfyUI（{new_cfg.url}）。LoRA {len(loras)} 本"

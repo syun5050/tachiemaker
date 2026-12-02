@@ -78,14 +78,104 @@ def test_values_go_where_the_table_says(comfy):
     assert np.asarray(mask_png.convert("RGB"))[0, 0, 0] == 0
 
 
-def test_no_lora_passes_strength_zero_and_keeps_default_negative(comfy):
+def test_no_lora_takes_the_lora_node_out_and_rewires(comfy):
+    """Fix 1: with "none" the style-LoRA node is gone, so its file need not exist."""
+    comfy.loras.remove("moss-masterpieces-moss-timestep.safetensors")
     b = _backend(comfy)
     b.edit(EditRequest(base=_base(), mask=_mask(10, 10, 30, 40), prompt="smile"))
     g = comfy.prompts[0]
     default = load_workflow(bundled_path("moss_edit_api.json"))
-    assert g["5"]["inputs"]["strength_model"] == 0.0 and g["5"]["inputs"]["strength_clip"] == 0.0
-    assert g["5"]["inputs"]["lora_name"] == default["5"]["inputs"]["lora_name"]
+    assert "5" not in g
+    assert g["6"]["inputs"]["model"] == ["4", 0]  # was ["5", 0] -> node 5's model input
+    assert g["7"]["inputs"]["clip"] == ["2", 0] and g["8"]["inputs"]["clip"] == ["2", 0]  # was ["5", 1]
+    refs = [v for n in g.values() for v in n["inputs"].values() if isinstance(v, list) and len(v) == 2]
+    assert all(str(r[0]) in g for r in refs)  # no link points to a missing node
+    assert g["4"]["inputs"]["lora_name"] == "moss_image_edit_lora_rank_64_bf16.safetensors"  # edit LoRA stays
     assert g["8"]["inputs"]["prompt"] == default["8"]["inputs"]["prompt"]
+    assert "5" in b._edit[0]  # the template itself is untouched
+
+
+def test_no_lora_on_t2i_takes_node_4_out(comfy):
+    comfy.loras.remove("moss-masterpieces-moss-timestep.safetensors")
+    _backend(comfy).txt2img(T2IRequest(prompt="x", width=64, height=96))
+    g = comfy.prompts[0]
+    assert "4" not in g and g["5"]["inputs"]["model"] == ["1", 0]
+    assert g["6"]["inputs"]["clip"] == ["2", 0] and g["7"]["inputs"]["clip"] == ["2", 0]
+
+
+def test_chosen_lora_keeps_the_node(comfy):
+    _backend(comfy).edit(EditRequest(base=_base(), mask=_mask(1, 1, 9, 9), prompt="x",
+                                     lora="style-a.safetensors", strength=0.5))
+    g = comfy.prompts[0]
+    assert g["5"]["inputs"]["lora_name"] == "style-a.safetensors" and g["6"]["inputs"]["model"] == ["5", 0]
+
+
+@pytest.mark.parametrize("new_format", [False, True])
+def test_preflight_passes_when_everything_is_there(comfy, new_format):
+    comfy.new_combo_format = new_format
+    b = _backend(comfy)
+    b.preflight()
+    assert b.list_loras() == comfy.loras
+
+
+def test_preflight_lists_every_problem_at_once(comfy):
+    """Fix 2: missing node classes and model files are named in one message."""
+    comfy.classes.discard("TextEncodeMOSSImageEdit")
+    comfy.models[("UNETLoader", "unet_name")] = ["other.safetensors"]
+    comfy.models[("VAELoader", "vae_name")] = []
+    comfy.loras.remove("moss_image_edit_lora_rank_64_bf16.safetensors")
+    comfy.loras.remove("moss-masterpieces-moss-timestep.safetensors")  # style slot: not checked
+    with pytest.raises(BackendError) as ei:
+        _backend(comfy).preflight()
+    msg = str(ei.value)
+    assert "ノード TextEncodeMOSSImageEdit がありません" in msg
+    assert "models/diffusion_models に moss_image_sft_int8_convrot.safetensors がありません" in msg
+    assert "models/vae に flux2-vae_small.safetensors がありません" in msg
+    assert "models/loras に moss_image_edit_lora_rank_64_bf16.safetensors がありません" in msg
+    assert "moss-masterpieces" not in msg
+    assert msg.count("TextEncodeMOSSImageEdit") == 1  # same node in two places: once
+
+
+@pytest.mark.parametrize("w,h", [(50, 64), (48, 70)])
+def test_size_not_multiple_of_16_is_refused_first(comfy, w, h):
+    """Fix 3."""
+    base = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+    mask = Image.new("L", (w, h), 0)
+    mask.paste(255, (1, 1, 9, 9))
+    b = _backend(comfy)
+    with pytest.raises(BackendError, match="16の倍数"):
+        b.edit(EditRequest(base=base, mask=mask, prompt="x"))
+    with pytest.raises(BackendError, match="16の倍数"):
+        b.txt2img(T2IRequest(prompt="x", width=w, height=h))
+    assert comfy.uploads == [] and comfy.prompts == []
+
+
+def test_negative_seed_is_refused(comfy):
+    """Fix 4."""
+    b = _backend(comfy)
+    with pytest.raises(BackendError, match="シード"):
+        b.edit(EditRequest(base=_base(), mask=_mask(1, 1, 9, 9), prompt="x", seed=-1))
+    with pytest.raises(BackendError, match="シード"):
+        b.txt2img(T2IRequest(prompt="x", width=64, height=96, seed=-5))
+    assert comfy.prompts == []
+
+
+@pytest.mark.parametrize("url,direct", [
+    ("http://127.0.0.1:8188", True), ("http://localhost:8000", True), ("http://[::1]:8188", True),
+    ("http://192.168.1.20:8188", False),
+])
+def test_local_server_skips_proxy(url, direct, monkeypatch):
+    """Fix 5: a proxy in the environment is not used for this PC's own ComfyUI."""
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:9")
+    b = ComfyUIBackend(url)
+    handlers = [h for h in b._opener.handlers if isinstance(h, __import__("urllib.request").request.ProxyHandler)]
+    assert all(not h.proxies for h in handlers) is direct
+
+
+def test_local_server_works_with_a_bad_proxy_set(comfy, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("NO_PROXY", "")
+    _backend(comfy).ping()
 
 
 def test_raw_redraw_is_returned_and_compose_keeps_outside(comfy):
@@ -120,8 +210,8 @@ def test_list_loras_and_missing_lora_is_refused_before_running(comfy):
 
 def test_comfy_validation_error_is_shown(comfy):
     b = _backend(comfy)
-    comfy.loras.remove("moss-masterpieces-moss-timestep.safetensors")  # default slot LoRA gone
-    with pytest.raises(BackendError, match="lora_name"):
+    comfy.models[("UNETLoader", "unet_name")] = []  # model file gone after connecting
+    with pytest.raises(BackendError, match="unet_name"):
         b.edit(EditRequest(base=_base(), mask=_mask(1, 1, 9, 9), prompt="x"))
 
 
@@ -248,6 +338,11 @@ def test_workspace_switch_backend(comfy, tmp_path):
     with pytest.raises(BackendError):
         ws.switch_backend("comfyui", f"http://127.0.0.1:{_closed_port()}")
     assert isinstance(ws.backend, ComfyUIBackend) and ws.project.backend.url == comfy.url
+    comfy.models[("VAELoader", "vae_name")] = []  # preflight runs on the engine button
+    ws.switch_backend("mock")
+    with pytest.raises(BackendError, match="models/vae"):
+        ws.switch_backend("comfyui", comfy.url)
+    assert ws.project.backend.kind == "mock"
     assert ws.switch_backend("mock") == "バックエンド: モック"
 
 

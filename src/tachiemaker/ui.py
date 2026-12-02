@@ -231,7 +231,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     prompt = gr.Textbox(label="指示文", placeholder="例: 右腕を上げる / 笑顔にする", lines=2)
                     with gr.Row():
                         count = gr.Number(value=3, precision=0, minimum=1, maximum=16, label="候補の枚数")
-                        seed = gr.Number(value=0, precision=0, label="シード（乱数）")
+                        seed = gr.Number(value=0, precision=0, minimum=0, label="シード（乱数）")
                     btn_run = gr.Button("✨ 描き直す", variant="primary", size="lg")
                     with gr.Accordion("＋ 部位（スロット）を追加", open=False):
                         new_slot_id = gr.Textbox(label="部位の ID（小文字英数字とハイフン）", placeholder="例: hat")

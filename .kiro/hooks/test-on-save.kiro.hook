@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "name": "保存時テスト",
+  "description": "test-on-save: src/tachiemaker の .py を保存したら、対応する pytest を実行し、失敗が product.md の4つの保証のどれに関わるかを報告する（報告のみ。コードは直さない）。",
+  "version": "1",
+  "when": {
+    "type": "fileEdited",
+    "patterns": [
+      "src/tachiemaker/**/*.py"
+    ]
+  },
+  "then": {
+    "type": "askAgent",
+    "prompt": "src/tachiemaker/ の Python ファイルが保存されました。次の手順でテストだけを行い、報告してください。\n\n1. 保存されたファイル名から、tests/ にある対応テストを探す（例: compose.py → tests/test_compose*.py、export.py → tests/test_export*.py、backends/comfyui.py → tests/test_comfyui*.py、ui.py → tests/test_ui*.py）。見つかればそれを、見つからなければ全体を実行する:\n   - 見つかった場合: .venv\\Scripts\\python.exe -m pytest -q <見つかったテスト>\n   - 見つからない場合: .venv\\Scripts\\python.exe -m pytest -x -q\n2. 全部通ったら「保存時テスト: N 件成功」と1行だけ報告する。\n3. 失敗したら、失敗したテスト名と原因を短く報告する。あわせて、.kiro/steering/product.md の4つの保証のどれに関わるかを書く:\n   (1) マスク外は基準絵とバイト一致する\n   (2) スロット範囲が重なれば書き出しを止める\n   (3) PSD は「くり抜いた土台」＋スロットごとのグループで、各グループは1枚だけ表示\n   (4) PSD の読み戻しで全組み合わせが 1/255 以内\n   どれにも当たらなければ「保証外」と書く。\n\n守ること: コードやテストの修正はしない（報告だけ）。Git の変更操作（commit・push・reset など）はしない。ファイルを削除しない。外部へ送信しない。psd-tools のバージョンを変えない。"
+  }
+}

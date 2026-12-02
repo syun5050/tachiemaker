@@ -1,108 +1,238 @@
 # Tachiemaker
 
-## Overview
+**1枚の絵をレイヤーに分けて、違和感のない表情・ポーズ差分を作り、PSDで書き出すツール**
 
-Tachiemaker is a local character standing-picture harness. It organizes
-character art into reusable parts, builds a layered PSD and transparent PNG
-set for YMM4, and prepares MOSS-Image-Base generation with a character LoRA.
-It also includes dataset preparation, review, and export tooling.
+> **English summary**
+> Tachiemaker turns one character picture into a layered PSD with expression and pose variants.
+> You paint a mask over a part (arm, face, legs, item), and an image-edit model redraws only that area; every pixel outside the mask stays identical to the base picture.
+> Because slot masks never overlap, any combination of variants lines up perfectly, and the export is checked by reading the PSD back.
+> It bridges existing tools: a ComfyUI image-edit workflow (MOSS-Image) on one side and PSD-based avatar tools such as YMM4 on the other (Kiroween 2026, Frankenstein category).
+> Built with Kiro using specs, steering and task-driven development. Code is MIT-0; model weights are not bundled.
 
-The repository contains the Tachiemaker Python package, example projects,
-tests, and transfer fixtures. Model weights and generated run outputs are not
-included.
+<!-- TODO: デモ画像を置く（例: docs/demo_base.png, docs/demo_grid.png） -->
+<!-- ![基準絵と差分の組み合わせ](docs/demo_grid.png) -->
 
-## Requirements
+---
 
-- Python 3.11 or newer
-- Git (used for trainer checkout provenance)
-- Windows (for the YMM4/PSD workflow) or Linux (for headless tooling)
-- Optional: an NVIDIA CUDA GPU for real MOSS-Image-Base generation
-- Optional: a pinned KohakuMossTrainer checkout for the real generation runner
-- YMM4 and a PSD viewer for importing the exported layered project
-- Model weights (such as the anime-seg ONNX model) are downloaded separately;
-  they are not stored in this repository
+## これは何？
 
-### Background removal model
+ゆっくりMovieMaker4（YMM4）などの「PSD立ち絵」は、腕・表情・足などのパーツをレイヤーで切り替えて使います。AI画像生成で立ち絵を作ろうとすると、ポーズや表情を変えるたびに絵全体が少しずつ変わってしまい、パーツを組み替えたときに境目がずれます。
 
-The background-removal model `isnetis.onnx` is not bundled with this
-repository. Download it from the skytnt/anime-seg model repository:
+Tachiemaker は、**確定した1枚の基準絵だけを土台にして、変えたい部分だけを描き直す**ことでこの問題を避けます。
 
-- https://huggingface.co/skytnt/anime-seg
-- Revision: 976cbb9ba61600e0993d1ee2a8a247ae05d183ee
-- Direct file: https://huggingface.co/skytnt/anime-seg/resolve/976cbb9ba61600e0993d1ee2a8a247ae05d183ee/isnetis.onnx?download=true
+1. 基準絵を1枚読み込む
+2. 「右腕」「表情」などの部位ごとに、描き直す範囲を赤く塗る
+3. 指示文（例:「右腕を上げる」「笑顔にする」）を書いて描き直す
+4. 候補から気に入ったものを採用し、組み合わせを確認して PSD に書き出す
 
-Place the downloaded file at `models/anime-seg/isnetis.onnx`. The model
-directory is ignored by Git. See THIRD_PARTY.md for the SHA-256, size, and
-Apache-2.0 licence.
+### 違和感が出ない理由
 
-## Installation
+- **マスクの外は基準絵と1画素も変わりません。** モデルが絵全体を描き直しても、使うのはマスクの内側だけです。貼り戻しのぼかしもマスクの内側にだけかけます。
+- **部位の範囲は互いに重なりません。** 1画素でも重なっていれば書き出しを止めます。だから、どの差分をどう組み合わせても隣の部位を壊しません。
+- **PSD は「部位をくり抜いた土台」＋「部位ごとのグループ」です。** 各グループは常に1枚だけ表示されます。
+- **書き出した PSD を読み戻して、全組み合わせを合成結果と比べます。** 差は各チャンネル最大 1/255 以内です。
 
-Create a virtual environment and install the package in editable mode:
+### デモ
 
-    python -m venv .venv
-    .venv\Scripts\python -m pip install -e .
+デモの基準絵は MOSS-Image で生成したオリジナルの1枚です。そこから表情3種 × 腕2種の差分を作り、PSD に書き出して YMM4 で切り替えています。
 
-On Linux or macOS, activate the environment first:
+<!-- TODO: YouTube デモ動画のリンク -->
 
-    python -m venv .venv
-    source .venv/bin/activate
-    python -m pip install -e .
+---
 
-Install the development dependencies for the test suite:
+## Kiro での作り方
 
-    python -m pip install -e ".[dev]"
+このリポジトリはハッカソン「Kiroween 2026」向けに、Kiro で開発しました。ルートの `.kiro/` にそのまま残しています。
 
-Model weights, local environments, caches, and generated run outputs are
-ignored by Git. See .gitignore for the exact rules.
-
-## Usage
-
-<!-- The full usage guide is written in task 15. -->
-
-### ComfyUI backend (MOSS-Image edit)
-
-The app can send redraws to a ComfyUI server. The bundled workflows are in
-`src/tachiemaker/backends/workflows/`:
-
-| File | Use |
+| 場所 | 中身 |
 | --- | --- |
-| `moss_edit_api.json` | Redraw (MOSS-Image SFT + edit LoRA) |
-| `moss_base_api.json` | Base picture generation |
-| `injection_table.json` | Where prompt, negative, seed, LoRA, strength, image, mask and batch go |
+| `.kiro/steering/product.md` | 目的と「4つの保証」、進め方の決まり（GPU はモックで開発、ファイルを消さない、Git は読むだけ など） |
+| `.kiro/steering/tech.md` | 使う技術と規約（psd-tools のバージョン固定、原子的な書き込み、表示文言は日本語 など） |
+| `.kiro/steering/structure.md` | モジュール構成とプロジェクトフォルダの形、import の向き |
+| `.kiro/specs/tachie-mvp/requirements.md` | 要件（R1〜R8）。各要件に受け入れ条件 |
+| `.kiro/specs/tachie-mvp/design.md` | 設計。貼り戻しの式、重なり検査、PSD の構造、ComfyUI 連携 |
+| `.kiro/specs/tachie-mvp/tasks.md` | 日ごとのタスク。各タスクに担当・完了条件・対応する要件番号 |
+| `.kiro/specs/tachie-mvp/old/` | 方針転換する前の旧 spec（残してあります） |
 
-Set the server in the 基準絵 tab (backend `comfyui` and its URL), or in
-`project.yaml`:
+**進め方**
+
+- steering に「守ること」を書き、Kiro は毎回それを前提に動きます。たとえば「マスク外はバイト一致」「重なれば書き出し停止」は steering と requirements の両方にあり、テストで確かめています。
+- タスクは tasks.md の1行ずつ Kiro に渡し、完了条件（テストが通る、全組が読み戻し差 1/255 以内 など）を満たしたらチェックを付けました。
+- **途中で方針を変えました。** 最初の spec（`old/`）は「キャラ LoRA で毎回絵を生成し直す」方式でしたが、差分ごとに絵がずれる問題が解けず、「基準絵のマスク内だけ描き直す」方式に spec を書き直しました。旧版を `old/` に残し、steering に「旧版には従わない」と書いて、Kiro が古い前提に戻らないようにしています。
+- GPU を使う作業は別の PC で行い、Kiro 側はモックの描き直し（`backends/mock.py`）で UI と書き出しまでを最後まで作りました。
+
+---
+
+## 必要なもの
+
+- Python 3.11 以上
+- Windows（YMM4 で使う場合）。Linux でも UI と書き出しは動きます
+- 実際に描き直すには:
+  - [ComfyUI](https://github.com/comfyanonymous/ComfyUI)（MOSS-Image に対応した版。`TextEncodeMOSSImageEdit` ノードが使えること）
+  - NVIDIA GPU（メイン PC で 1 枚約 20 秒でした）
+  - 下の「ComfyUI の設定」にあるモデル一式
+- GPU が無くても、**モック**（決まった模様を描くダミーの描き直し）で全部の操作を試せます
+
+---
+
+## インストール
+
+```bat
+git clone https://github.com/syun5050/tachiemaker
+cd tachiemaker
+python -m venv .venv
+.venv\Scripts\python -m pip install -e ".[ui]"
+```
+
+Linux / macOS:
+
+```sh
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[ui]"
+```
+
+テストも動かす場合は `".[ui,dev]"` を入れて `python -m pytest -q`。
+
+### 背景透過モデル（任意）
+
+基準絵の背景を透過したいときは、`isnetis.onnx` を別途ダウンロードして `models/anime-seg/isnetis.onnx` に置きます（リポジトリには含めていません）。
+
+- https://huggingface.co/skytnt/anime-seg （revision `976cbb9ba61600e0993d1ee2a8a247ae05d183ee`）
+- 直リンク: https://huggingface.co/skytnt/anime-seg/resolve/976cbb9ba61600e0993d1ee2a8a247ae05d183ee/isnetis.onnx?download=true
+
+SHA-256 とサイズは [THIRD_PARTY.md](THIRD_PARTY.md) にあります。読み込み時に SHA-256 を確かめます。置かなくても、透過以外の機能は使えます。
+
+この場所は起動したフォルダから見た位置です。UI は **リポジトリ直下（`tachiemaker` フォルダ）で** 起動してください。別の場所から起動すると、モデルが見つからず「背景分離モデルが未設定」になります。
+
+---
+
+## 起動
+
+新しいキャラのプロジェクトを作って開く（名前・幅・高さ）:
+
+```bat
+.venv\Scripts\python -m tachiemaker.ui my-chara --create my-chara 832 1216
+```
+
+2回目からはフォルダを指定するだけです:
+
+```bat
+.venv\Scripts\python -m tachiemaker.ui my-chara
+```
+
+ブラウザで http://127.0.0.1:7860 を開きます（`--port` で変更可。localhost のみで待ち受けます）。
+
+---
+
+## ComfyUI の設定
+
+1. ComfyUI を起動します（既定の URL は `http://127.0.0.1:8188`）。**ComfyUI Desktop 版は既定のポートが 8000** なので、URL は `http://127.0.0.1:8000` にします。
+2. 次のモデルを ComfyUI の各フォルダに置きます。ファイル名は同梱ワークフローの既定値です。本体（int8 版）は [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image) にあります。テキストエンコーダと VAE も同じページの導入手順を参照してください。編集 LoRA は [chinoll/Moss-Image-Edit](https://huggingface.co/chinoll/Moss-Image-Edit) から入手します。
+
+   | 種類 | ファイル名 | 置き場所 |
+   | --- | --- | --- |
+   | 本体（MOSS-Image SFT） | `moss_image_sft_int8_convrot.safetensors` | `models/diffusion_models` |
+   | テキストエンコーダ | `qwen3.5_9b_w4a8_gptq.safetensors` | `models/text_encoders` |
+   | VAE | `flux2-vae_small.safetensors` | `models/vae` |
+   | 編集 LoRA（chinoll/Moss-Image-Edit） | `moss_image_edit_lora_rank_64_bf16.safetensors` | `models/loras` |
+
+3. Tachiemaker の「基準絵」タブで、描き直しエンジンを `comfyui` にし、URL を入れて「エンジンを設定」を押します。
+
+`project.yaml` に直接書くこともできます:
 
 ```yaml
 backend:
   kind: comfyui
   url: "http://127.0.0.1:8188"
-  # Optional: your own workflow and table, relative to the project folder.
+  # 自分のワークフローを使う場合（プロジェクトフォルダからの相対パス）
   # edit_workflow: workflows/my_edit.json
   # injection_table: workflows/my_table.json
   timeout_s: 600
 ```
 
-The models named in the workflow must be on the ComfyUI side. A style LoRA
-is picked from the server's LoRA list; "none" runs the LoRA slot at strength 0.
+同梱のワークフローは `src/tachiemaker/backends/workflows/` にあります。
 
-#### Draw the mask big enough
+| ファイル | 用途 |
+| --- | --- |
+| `moss_edit_api.json` | 描き直し（MOSS-Image SFT ＋ 編集 LoRA） |
+| `moss_base_api.json` | 基準絵の生成 |
+| `injection_table.json` | 指示文・ネガティブ・シード・LoRA・強さ・画像・マスクを、ワークフローのどのノードに入れるかの表 |
 
-MOSS redraws the **whole picture**. Tachiemaker then keeps only the part
-inside your mask and leaves every pixel outside it exactly as in the base
-picture. Anything the model draws outside the mask is thrown away.
+ワークフロー JSON と差し込み表を差し替えれば、別のモデルでも使えます（アプリ側はモデルを決め打ちしていません）。
 
-So the mask must cover **where the part will be after the change**, not only
-where it is now:
+### 画風 LoRA
 
-- Raising an arm: paint the old arm **and** the area the raised arm and hand
-  will reach. Otherwise the new arm is cut off at the mask edge.
-- Pulling a leg back: paint both the old leg and where the moved leg and foot
-  will stand.
-- If that area runs into another slot's area (for example a hand over the
-  face), the overlap check stops export. Make the masks smaller, or merge the
-  two slots into one.
+対応するモデル系（MOSS-Image）の LoRA を ComfyUI の `models/loras` に置くと、「基準絵」タブの「画風 LoRA」に出てきます。選んで強さを決め、「LoRA を設定」を押します。「なし」を選ぶと LoRA の枠をワークフローから外して動かします（その LoRA のファイルが ComfyUI に無くても動きます）。LoRA の学習はこのツールの対象外です。
 
-## License
+---
 
-MIT No Attribution (MIT-0). See LICENSE.
+## 使い方（4つのタブ）
+
+### 1. 基準絵
+
+- 基準絵（PNG / JPEG）を読み込みます。全身・正面・無地の背景で、手足が見えている絵が向いています。
+- 「✂ 背景を透過する」で透過版を作れます（背景透過モデルが必要）。**読み込んだらすぐ、描き直しの前に** 押してください。パーツを1つでも採用したあとは、作ったパーツと基準絵がずれるため、透過版は作れません。
+- 描き直しエンジン（`mock` / `comfyui`）と画風 LoRA をここで設定します。
+
+### 2. パーツ作成
+
+① 部位を選ぶ → ② 赤い筆で描き直す範囲を塗る → ③ 指示文を書いて描き直す
+
+- 「🖼 基準絵をエディタに読み込む」で、塗るための絵を出します。
+- 部位は最初から 右腕・左腕・表情・足・小物 があります。「追加」で増やせます（ID は小文字英数字とハイフン）。
+- 候補の枚数とシードを決めて「✨ 描き直す」。候補をクリックして選び、差分の ID と表示名（例: `up` / 上げる）を付けて「✔ 選んだ候補を採用」。
+- 他の部位と範囲が重なっていると、重なりが赤く表示されます。
+
+### 3. 組み合わせ
+
+- 部位ごとに差分を選ぶと、重ねた結果がすぐ出ます。
+- 「🔍 全組チェック」で、すべての組み合わせを合成して確かめます。
+
+### 4. 書き出し
+
+- 全組チェックに合格すると「📦 PSD を書き出す」で PSD と `manifest.json`（使った LoRA 名・強さ入り）が出ます。
+- 出力先は `exports/<セットID>/character.psd` です。YMM4 の立ち絵にそのまま登録できます。
+
+---
+
+## マスクの塗り方（大事）
+
+MOSS は **絵全体** を描き直します。Tachiemaker はそのうち **マスクの内側だけ** を使い、外側は基準絵のまま残します。マスクの外にモデルが描いたものは捨てられます。
+
+なので、マスクは **今パーツがある場所** だけでなく、**変えたあとにパーツが来る場所** まで塗ってください。
+
+- **腕を上げる:** 今の腕 **と**、上げた腕・手が届く範囲まで塗る。塗らないと新しい腕がマスクの端で切れます。
+- **足を引く:** 今の足と、動かした足・つま先が来る場所の両方を塗る。
+- **表情:** 目・眉・口を囲むように。髪の毛先まで広げすぎないほうが安定します。
+- その範囲が他の部位と重なる場合（たとえば顔の前に手を持ってくる）は、重なり検査で書き出しが止まります。マスクを小さくするか、2つの部位を1つにまとめてください。
+- 手に持つ小物は「小物」ではなく、その腕の部位に入れてください。
+
+---
+
+## 制限事項
+
+- 描き直しの品質は使うモデルしだいです。指が崩れる・服の柄が変わるなどは、マスクと指示文を変えて候補を出し直してください。
+- 部位どうしが重なる差分（顔の前の手、顔に重なる小物）は作れません。
+- 胴体・衣装の差分、別アングル、口パク・目パチ用の分割、マスクの自動作成には対応していません。
+- 画風 LoRA は1本まで。LoRA の学習機能はありません。
+- 描き直しはローカルの ComfyUI のみです（クラウド実行には対応していません）。
+- 確認したのは YMM4 での PSD 読み込みと切り替えです。他のソフトでの表示は未確認です。
+
+---
+
+## ライセンス
+
+- **Tachiemaker 本体（コードと文書）: MIT No Attribution (MIT-0)。** [LICENSE](LICENSE) を見てください。
+- モデルの重みはリポジトリに **含めていません**。各自で入手し、それぞれの配布条件に従ってください。
+
+| 使うもの | ライセンス | 同梱 |
+| --- | --- | --- |
+| [MOSS-Image-SFT（OpenMOSS）](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT)。int8 版は [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image) | Apache-2.0 | しない |
+| 編集 LoRA [chinoll/Moss-Image-Edit](https://huggingface.co/chinoll/Moss-Image-Edit) | コードは GPLv3。**重みのライセンスは配布元に明記がありません** | しない |
+| [skytnt/anime-seg](https://huggingface.co/skytnt/anime-seg) `isnetis.onnx` | Apache-2.0 | しない |
+| ONNX Runtime | MIT | pip で入る |
+
+詳しくは [THIRD_PARTY.md](THIRD_PARTY.md) を見てください。
+
+デモの基準絵は MOSS-Image で生成したオリジナルの絵です。既存のキャラクターや他人の絵は使っていません。`examples/original/` の見本画像はこのリポジトリのオリジナル素材（MIT-0）です。

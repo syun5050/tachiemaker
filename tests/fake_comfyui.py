@@ -22,8 +22,22 @@ from PIL import Image
 
 
 class FakeComfy:
-    def __init__(self, loras=("style-a.safetensors", "moss-masterpieces-moss-timestep.safetensors")):
+    def __init__(self, loras=("style-a.safetensors", "moss-masterpieces-moss-timestep.safetensors",
+                              "moss_image_edit_lora_rank_64_bf16.safetensors")):
         self.loras = list(loras)
+        # model files per loader input, as /object_info lists them
+        self.models = {
+            ("UNETLoader", "unet_name"): ["moss_image_sft_int8_convrot.safetensors"],
+            ("CLIPLoader", "clip_name"): ["qwen3.5_9b_w4a8_gptq.safetensors"],
+            ("VAELoader", "vae_name"): ["flux2-vae_small.safetensors"],
+        }
+        self.classes = {
+            "UNETLoader", "CLIPLoader", "VAELoader", "LoraLoader", "LoraLoaderModelOnly",
+            "SkipLayerGuidanceDiTSimple", "TextEncodeMOSSImageEdit", "CLIPTextEncode",
+            "EmptyFlux2LatentImage", "KSampler", "VAEDecode", "LoadImage", "LoadImageMask",
+            "ImageCompositeMasked", "SaveImage",
+        }
+        self.new_combo_format = False  # ["COMBO", {"options": [...]}] like newer ComfyUI
         self.inputs: dict[str, bytes] = {}
         self.outputs: dict[str, bytes] = {}
         self.history: dict[str, dict] = {}
@@ -43,6 +57,19 @@ class FakeComfy:
     def __exit__(self, *exc) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+    def _all_models(self) -> dict[tuple[str, str], list[str]]:
+        out = dict(self.models)
+        out[("LoraLoader", "lora_name")] = self.loras
+        out[("LoraLoaderModelOnly", "lora_name")] = self.loras
+        return out
+
+    def _node_info(self, cls: str) -> dict:
+        required = {}
+        for (c, field), names in self._all_models().items():
+            if c == cls:
+                required[field] = ["COMBO", {"options": list(names)}] if self.new_combo_format else [list(names)]
+        return {"input": {"required": required}, "name": cls}
 
     # -- "execution" -------------------------------------------------------------
     def _execute(self, graph: dict) -> dict:
@@ -105,9 +132,11 @@ class FakeComfy:
                 u = urlsplit(self.path)
                 if u.path == "/system_stats":
                     return self._send(200, {"system": {"os": "fake"}})
-                if u.path == "/object_info/LoraLoader":
-                    return self._send(200, {"LoraLoader": {"input": {"required": {
-                        "lora_name": [fake.loras], "strength_model": ["FLOAT", {}]}}}})
+                if u.path == "/object_info":
+                    return self._send(200, {c: fake._node_info(c) for c in fake.classes})
+                if u.path.startswith("/object_info/"):
+                    cls = u.path.rsplit("/", 1)[1]
+                    return self._send(200, {cls: fake._node_info(cls)} if cls in fake.classes else {})
                 if u.path.startswith("/history/"):
                     pid = u.path.rsplit("/", 1)[1]
                     with fake._lock:
@@ -143,14 +172,19 @@ class FakeComfy:
                 if self.path == "/prompt":
                     graph = json.loads(body)["prompt"]
                     fake.prompts.append(graph)
+                    errors = {}
                     for nid, node in graph.items():
-                        if node["class_type"] in ("LoraLoader",) and node["inputs"]["lora_name"] not in fake.loras:
-                            return self._send(400, {
-                                "error": {"type": "prompt_outputs_failed_validation",
-                                          "message": "Prompt outputs failed validation"},
-                                "node_errors": {nid: {"class_type": "LoraLoader", "errors": [{
+                        cls = node["class_type"]
+                        for (c, field), names in fake._all_models().items():
+                            if c == cls and node["inputs"].get(field) not in names:
+                                errors[nid] = {"class_type": cls, "errors": [{
                                     "message": "Value not in list",
-                                    "details": f"lora_name: '{node['inputs']['lora_name']}' not in list"}]}}})
+                                    "details": f"{field}: '{node['inputs'].get(field)}' not in list"}]}
+                    if errors:
+                        return self._send(400, {
+                            "error": {"type": "prompt_outputs_failed_validation",
+                                      "message": "Prompt outputs failed validation"},
+                            "node_errors": errors})
                     pid = uuid.uuid4().hex
                     if fake.fail_run:
                         fake.history[pid] = {"outputs": {}, "status": {

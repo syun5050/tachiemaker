@@ -136,6 +136,64 @@ def _set_canvas(graph: dict[str, Any], width: int, height: int) -> None:
             node["inputs"]["height"] = height
 
 
+# Loader nodes whose file inputs must exist on the server: (input, models/<folder>)
+MODEL_INPUTS: dict[str, tuple[tuple[str, str], ...]] = {
+    "UNETLoader": (("unet_name", "diffusion_models"),),
+    "CLIPLoader": (("clip_name", "text_encoders"),),
+    "VAELoader": (("vae_name", "vae"),),
+    "LoraLoader": (("lora_name", "loras"),),
+    "LoraLoaderModelOnly": (("lora_name", "loras"),),
+    "CheckpointLoaderSimple": (("ckpt_name", "checkpoints"),),
+}
+SIZE_STEP = 16  # Flux2-type empty latents round width/height to this
+
+
+def _choices(node_info: Any, field: str) -> list[str] | None:
+    """Options of a combo input in /object_info, old (``[[...]]``) or new (``["COMBO", {options}]``) form."""
+    try:
+        spec = node_info["input"].get("required", {}).get(field) or node_info["input"].get("optional", {})[field]
+    except (KeyError, TypeError, AttributeError):
+        return None
+    if not isinstance(spec, list) or not spec:
+        return None
+    if isinstance(spec[0], list):
+        return [str(x) for x in spec[0]]
+    if spec[0] == "COMBO" and len(spec) > 1 and isinstance(spec[1], dict):
+        return [str(x) for x in spec[1].get("options", [])]
+    return None
+
+
+def _bypass_node(graph: dict[str, Any], node_id: str) -> None:
+    """Remove a model/clip pass-through node: links to its output 0 go to its ``model``
+    input, links to output 1 go to its ``clip`` input."""
+    node = graph.pop(node_id)
+    feeds = {0: node["inputs"].get("model"), 1: node["inputs"].get("clip")}
+    for other in graph.values():
+        for key, val in other.get("inputs", {}).items():
+            if isinstance(val, list) and len(val) == 2 and str(val[0]) == node_id:
+                src = feeds.get(val[1])
+                if src is None:
+                    raise BackendError(f"ノード {node_id} を外せません（出力 {val[1]} の代わりがありません）")
+                other["inputs"][key] = list(src)
+
+
+def _check_size(width: int, height: int) -> None:
+    if width % SIZE_STEP or height % SIZE_STEP:
+        raise BackendError(
+            f"基準絵の幅と高さは16の倍数にしてください（今は {width}x{height}）。"
+            "MOSSの出力サイズが合わなくなります")
+
+
+def _check_seed(seed: int) -> None:
+    if int(seed) < 0:
+        raise BackendError(f"シードは0以上にしてください（今は {seed}）")
+
+
+def _is_local(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 def _check_url(url: str) -> str:
     parts = urllib.parse.urlsplit(url.strip())
     if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -201,6 +259,9 @@ class ComfyUIBackend:
         self.poll_s = poll_s
         self.request_timeout_s = request_timeout_s
         self.client_id = f"tachiemaker-{uuid.uuid4().hex[:12]}"
+        # A Windows proxy/VPN setting can catch even 127.0.0.1; local servers go direct.
+        self._opener = (urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                        if _is_local(self.url) else urllib.request.build_opener())
         self._edit = self._prepare(self.edit_path)
         self._t2i = self._prepare(self.t2i_path)
 
@@ -215,7 +276,7 @@ class ComfyUIBackend:
         if ctype:
             req.add_header("Content-Type", ctype)
         try:
-            with urllib.request.urlopen(req, timeout=self.request_timeout_s) as r:
+            with self._opener.open(req, timeout=self.request_timeout_s) as r:
                 return r.read()
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")
@@ -293,23 +354,57 @@ class ComfyUIBackend:
 
     def list_loras(self) -> list[str]:
         data = self._json("GET", "/object_info/LoraLoader")
-        try:
-            names = data["LoraLoader"]["input"]["required"]["lora_name"][0]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise BackendError("ComfyUI に LoraLoader がありません") from exc
-        if isinstance(names, str) and names == "COMBO":  # newer ComfyUI: options in the 2nd item
-            names = data["LoraLoader"]["input"]["required"]["lora_name"][1].get("options", [])
-        return list(names)
+        names = _choices(data.get("LoraLoader") if isinstance(data, dict) else None, "lora_name")
+        if names is None:
+            raise BackendError("ComfyUI に LoraLoader がありません")
+        return names
 
     def _style(self, graph: dict[str, Any], inj: Injection, lora: str | None, strength: float) -> None:
         if lora:
             inj.put(graph, "lora_name", lora)
             inj.put(graph, "strength", float(strength))
-        else:  # "none": the loader stays but adds nothing (strength 0, design.md)
-            inj.put(graph, "strength", 0.0)
+        elif inj.has("lora_name"):
+            # "none": take the style-LoRA node out of the graph. Leaving it at strength 0
+            # still makes ComfyUI check that its file exists ("Value not in list").
+            _bypass_node(graph, inj.fields["lora_name"].node_id)
+
+    def preflight(self) -> None:
+        """Check, before any redraw, that ComfyUI has every node and model file the workflows use.
+
+        All problems are collected into one message. The style-LoRA slot is not checked: with
+        "none" it is taken out of the graph, and a chosen LoRA is checked by ``check_lora``.
+        """
+        info = self._json("GET", "/object_info")
+        if not isinstance(info, dict):
+            raise BackendError("ComfyUI の /object_info が読めません")
+        problems: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for graph, inj in (self._edit, self._t2i):
+            style = inj.fields["lora_name"].node_id if inj.has("lora_name") else None
+            for nid, node in graph.items():
+                cls = node.get("class_type", "")
+                if cls not in info:
+                    msg = f"ComfyUI にノード {cls} がありません。MOSS 対応の新しい ComfyUI で起動してください"
+                    if msg not in problems:
+                        problems.append(msg)
+                    continue
+                if nid == style:
+                    continue
+                for field, folder in MODEL_INPUTS.get(cls, ()):
+                    name = node.get("inputs", {}).get(field)
+                    if not isinstance(name, str) or (cls, name) in seen:
+                        continue
+                    seen.add((cls, name))
+                    choices = _choices(info[cls], field)
+                    if choices is not None and name not in choices:
+                        problems.append(f"ComfyUI の models/{folder} に {name} がありません")
+        if problems:
+            raise BackendError("ComfyUI の準備が足りません: " + "; ".join(problems))
 
     def edit(self, req: EditRequest) -> list[Image.Image]:
         """One redraw per candidate; candidate i uses seed + i. Returns the RAW full redraws."""
+        _check_size(*req.base.size)
+        _check_seed(req.seed)
         check_edit_request(req)
         check_lora(self, req.lora)
         template, inj = self._edit
@@ -339,6 +434,8 @@ class ComfyUIBackend:
         return out
 
     def txt2img(self, req: T2IRequest) -> list[Image.Image]:
+        _check_size(req.width, req.height)
+        _check_seed(req.seed)
         check_lora(self, req.lora)
         template, inj = self._t2i
         graph = copy.deepcopy(template)
