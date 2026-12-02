@@ -9,7 +9,8 @@ src/tachiemaker/
   backends/
     base.py      EditBackend インターフェース
     mock.py      GPU なしの決定的なダミー描き直し
-    comfyui.py   ComfyUI クライアント（タスク 12。今回は対象外）
+    comfyui.py   ComfyUI クライアント（差し込み表どおりに値を入れて API へ送る）
+    workflows/   同梱の MOSS ワークフローと injection_table.json
   schema.py      流用: ID 検証（validate_id）
   export.py      流用: PSD 書き込みと読み戻し
   sets.py        改修: 任意スロットの書き出し

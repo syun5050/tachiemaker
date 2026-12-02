@@ -4,6 +4,9 @@ This module only wires widgets to ``workspace.Workspace``; the behaviour is
 tested through that class. Nothing else in the package imports this module, so
 the rest works without Gradio.
 
+Layout: every tab is "left = controls, right = a big picture". Gradio 6 takes
+the theme and CSS in ``launch()``, so ``main`` passes ``THEME`` and ``CSS``.
+
 Run:  python -m tachiemaker.ui <project-folder> [--create NAME WIDTH HEIGHT]
 """
 
@@ -30,6 +33,75 @@ _NO_LORA = "（なし）"
 _CHECK_HEADERS = ["項目", "結果", "内容"]
 MAX_SLOTS = 12  # dropdowns prepared on the 組み合わせ tab
 
+THEME = gr.themes.Soft(
+    primary_hue="pink",
+    secondary_hue="violet",
+    neutral_hue="slate",
+    radius_size="lg",
+    font=[gr.themes.GoogleFont("M PLUS Rounded 1c"), "Meiryo", "sans-serif"],
+).set(
+    body_background_fill="#faf7fb",
+    block_border_width="0px",
+    block_shadow="0 1px 3px rgba(60,30,80,.08)",
+    button_primary_background_fill="linear-gradient(90deg,#ec4899,#8b5cf6)",
+    button_primary_background_fill_hover="linear-gradient(90deg,#db2777,#7c3aed)",
+    button_primary_text_color="white",
+    button_primary_border_color="transparent",
+    button_primary_background_fill_dark="linear-gradient(90deg,#ec4899,#8b5cf6)",
+    button_primary_background_fill_hover_dark="linear-gradient(90deg,#db2777,#7c3aed)",
+    button_primary_text_color_dark="white",
+    button_primary_border_color_dark="transparent",
+    block_border_width_dark="0px",
+    block_label_background_fill="transparent",
+    block_label_text_color="*neutral_500",
+    block_title_text_color="*neutral_600",
+    block_title_background_fill="transparent",
+)
+
+CSS = """
+html {overflow-y: scroll; scrollbar-gutter: stable;}
+.gradio-container {max-width: 1320px !important; width: 100% !important; margin: 0 auto !important;}
+#tm-hero {padding: 18px 24px; border-radius: 16px; color: white;
+  background: linear-gradient(120deg,#ec4899 0%,#8b5cf6 100%);}
+#tm-hero h1 {margin: 0; font-size: 28px; color: white;}
+#tm-hero p {margin: 4px 0 0; color: white; opacity: .95;}
+.tm-steps {display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap;}
+.tm-steps span {background: rgba(255,255,255,.22); padding: 2px 12px; border-radius: 999px; font-size: 13px;}
+#tm-status {padding: 0 !important; box-shadow: none !important; background: transparent !important;}
+#tm-status textarea {background: #f3eefa !important; font-size: 14px; padding: 6px 12px !important;
+  min-height: 0 !important;}
+#tm-status textarea::placeholder {color: #a99fbb;}
+.tm-hint {color: #6b6280; font-size: 13px;}
+.tm-row {flex-wrap: nowrap !important;}
+.tm-left {min-width: 360px !important;}
+.tm-right {min-width: 480px !important;}
+#tm-export {min-height: 60px; font-size: 18px;}
+#tm-open {min-height: 60px; white-space: nowrap;}
+footer {display: none !important;}
+"""
+
+# The pale-pink look is a light theme. A browser in dark mode would switch
+# Gradio to dark colours, so open the page in light mode (Gradio's ?__theme=light).
+HEAD = """
+<script>
+(() => {
+  const u = new URL(window.location.href);
+  if (u.searchParams.get("__theme") !== "light") {
+    u.searchParams.set("__theme", "light");
+    window.location.replace(u.toString());
+  }
+})();
+</script>
+"""
+
+HERO = """
+<div id="tm-hero">
+  <h1>🎨 Tachiemaker</h1>
+  <p>1枚の絵をパーツに分けて、違和感のない表情・ポーズ差分を作り、PSD に書き出します。</p>
+  <div class="tm-steps"><span>① 基準絵</span><span>② パーツ作成</span><span>③ 組み合わせ</span><span>④ 書き出し</span></div>
+</div>
+"""
+
 
 def _msg(exc: BaseException) -> str:
     """One readable Japanese line; pydantic's English wrapper is dropped."""
@@ -40,6 +112,11 @@ def _msg(exc: BaseException) -> str:
     else:
         text = str(exc)
     return f"できません: {text}"
+
+
+def _two_columns():
+    """A row that never wraps, so the left/right split stays put on every tab."""
+    return gr.Row(equal_height=False, elem_classes="tm-row")
 
 
 def build_app(ws: Workspace) -> gr.Blocks:
@@ -66,29 +143,35 @@ def build_app(ws: Workspace) -> gr.Blocks:
         return [[i.name, "OK" if i.ok else "NG", i.detail] for i in items]
 
     with gr.Blocks(title="Tachiemaker") as app:
-        gr.Markdown("# Tachiemaker\n基準絵 → パーツ作成 → 組み合わせ → 書き出し の順に進めます。")
-        status = gr.Textbox(label="状態", interactive=False)
+        gr.HTML(HERO)
+        status = gr.Textbox(show_label=False, interactive=False, elem_id="tm-status", lines=1, max_lines=2,
+                            placeholder="ここに操作の結果が出ます", container=False)
 
         # ------------------------------------------------------------ 基準絵
         with gr.Tab("基準絵"):
-            gr.Markdown(f"キャンバス: {size[0]} x {size[1]}。同じ寸法の PNG / JPEG を選んでください。")
-            base_file = gr.File(label="基準絵（PNG / JPEG）", file_types=[".png", ".jpg", ".jpeg"], type="filepath")
-            with gr.Row():
-                bg1 = gr.Radio(list(BACKGROUNDS), value="白", label="背景")
-                btn_cut = gr.Button("透過版を作る")
-            base_img = gr.Image(label="基準絵", interactive=False, type="pil", height=480, format="png")
-            with gr.Row():
-                backend_kind = gr.Radio(["mock", "comfyui"], value=ws.project.backend.kind, label="バックエンド")
-                backend_url = gr.Textbox(value=ws.project.backend.url, label="ComfyUI の URL")
-                btn_backend = gr.Button("バックエンドを設定")
-            with gr.Row():
-                first_loras = lora_choices()
-                saved_lora = ws.project.style.lora or _NO_LORA
-                if saved_lora not in first_loras:  # server offline or LoRA removed: still show it
-                    first_loras.append(saved_lora)
-                lora_dd = gr.Dropdown(choices=first_loras, value=saved_lora, label="画風 LoRA")
-                lora_strength = gr.Slider(0, 2, value=ws.project.style.strength, step=0.05, label="強度")
-                btn_style = gr.Button("LoRA を設定")
+            with _two_columns():
+                with gr.Column(scale=2, elem_classes="tm-left"):
+                    gr.Markdown(f"**キャンバス {size[0]} × {size[1]}**　同じ寸法の PNG / JPEG を選んでください。",
+                                elem_classes="tm-hint")
+                    base_file = gr.File(label="基準絵（PNG / JPEG）", file_types=[".png", ".jpg", ".jpeg"],
+                                        type="filepath", height=160)
+                    bg1 = gr.Radio(list(BACKGROUNDS), value="白", label="プレビューの背景")
+                    btn_cut = gr.Button("✂ 背景を透過する", variant="primary", size="lg")
+                    with gr.Accordion("⚙ 詳細設定（描き直しエンジン・画風 LoRA）", open=False):
+                        backend_kind = gr.Radio(["mock", "comfyui"], value=ws.project.backend.kind,
+                                                label="描き直しエンジン（mock = GPUなしの試し用）")
+                        backend_url = gr.Textbox(value=ws.project.backend.url, label="ComfyUI の URL",
+                                                 placeholder="例: http://127.0.0.1:8188")
+                        btn_backend = gr.Button("エンジンを設定", size="sm")
+                        first_loras = lora_choices()
+                        saved_lora = ws.project.style.lora or _NO_LORA
+                        if saved_lora not in first_loras:  # server offline or LoRA removed: still show it
+                            first_loras.append(saved_lora)
+                        lora_dd = gr.Dropdown(choices=first_loras, value=saved_lora, label="画風 LoRA")
+                        lora_strength = gr.Slider(0, 2, value=ws.project.style.strength, step=0.05, label="強さ")
+                        btn_style = gr.Button("LoRA を設定", size="sm")
+                with gr.Column(scale=3, elem_classes="tm-right"):
+                    base_img = gr.Image(label="基準絵", interactive=False, type="pil", height=620, format="png")
 
             def do_import(path, bg):
                 if not path:
@@ -120,7 +203,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 lora = None if lora in (None, "", _NO_LORA) else lora
                 try:
                     ws.set_style(lora, strength)
-                    return f"LoRA を設定しました: {lora or 'なし'}（強度 {strength}）"
+                    return f"LoRA を設定しました: {lora or 'なし'}（強さ {strength}）"
                 except _EXPECTED as e:
                     return _msg(e)
 
@@ -132,43 +215,49 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
         # ------------------------------------------------------------ パーツ作成
         with gr.Tab("パーツ作成"):
-            with gr.Row():
-                slot_dd = gr.Dropdown(choices=slot_choices(), value=ws.project.slots[0].id, label="スロット")
-                with gr.Accordion("スロットを追加", open=False):
-                    new_slot_id = gr.Textbox(label="スロット ID（小文字英数字とハイフン）")
-                    new_slot_label = gr.Textbox(label="表示名")
-                    btn_slot = gr.Button("追加")
-            gr.Markdown("赤い筆で、描き直す範囲を塗ります。腕を上げるときは、元の腕と新しい腕の位置を両方塗ります。")
-            btn_load = gr.Button("基準絵をエディタに読み込む")
-            editor = gr.ImageEditor(
-                label="マスク", type="pil", image_mode="RGBA", canvas_size=size,
-                brush=gr.Brush(colors=[("#ff0000", 0.6)], color_mode="fixed", default_size=24),
-                layers=False, height=640,
-            )
-            prompt = gr.Textbox(label="指示文（例: 右腕を上げる）")
-            with gr.Row():
-                seed = gr.Number(value=0, precision=0, label="seed")
-                count = gr.Number(value=3, precision=0, minimum=1, maximum=16, label="枚数")
-                btn_run = gr.Button("描き直す", variant="primary")
-            gallery = gr.Gallery(label="候補（クリックで選ぶ・白背景）", columns=3, type="pil", height=420,
-                                 format="png")
+            with _two_columns():
+                with gr.Column(scale=3, elem_classes="tm-right"):
+                    gr.Markdown("**① 部位を選ぶ → ② 赤い筆で描き直す範囲を塗る → ③ 指示文を書いて描き直す**　"
+                                "腕を上げるときは、元の腕と新しい腕の位置を両方塗ります。", elem_classes="tm-hint")
+                    editor = gr.ImageEditor(
+                        label="描き直す範囲（赤で塗る）", type="pil", image_mode="RGBA", canvas_size=size,
+                        brush=gr.Brush(colors=[("#ff0000", 0.6)], color_mode="fixed", default_size=24),
+                        layers=False, height=620,
+                    )
+                with gr.Column(scale=2, elem_classes="tm-left"):
+                    slot_dd = gr.Dropdown(choices=slot_choices(), value=ws.project.slots[0].id,
+                                          label="部位（スロット）")
+                    btn_load = gr.Button("🖼 基準絵をエディタに読み込む")
+                    prompt = gr.Textbox(label="指示文", placeholder="例: 右腕を上げる / 笑顔にする", lines=2)
+                    with gr.Row():
+                        count = gr.Number(value=3, precision=0, minimum=1, maximum=16, label="候補の枚数")
+                        seed = gr.Number(value=0, precision=0, label="シード（乱数）")
+                    btn_run = gr.Button("✨ 描き直す", variant="primary", size="lg")
+                    with gr.Accordion("＋ 部位（スロット）を追加", open=False):
+                        new_slot_id = gr.Textbox(label="部位の ID（小文字英数字とハイフン）", placeholder="例: hat")
+                        new_slot_label = gr.Textbox(label="部位の表示名", placeholder="例: 帽子")
+                        btn_slot = gr.Button("追加", size="sm")
+            gallery = gr.Gallery(label="候補（クリックで選ぶ）", columns=4, type="pil", height=360,
+                                 format="png", object_fit="contain")
             job_state = gr.State(None)
             pick_state = gr.State(0)
-            picked = gr.Markdown("選んだ候補: 1 枚目")
-            with gr.Row():
-                variant_id = gr.Textbox(label="バリエーション ID（例: up）")
-                variant_label = gr.Textbox(label="表示名（例: 上げる）")
-                btn_adopt = gr.Button("選んだ候補を採用", variant="primary")
-            overlap_img = gr.Image(label="スロット範囲の重なり（赤）", interactive=False, type="pil", height=480,
-                                   format="png")
-            overlap_txt = gr.Textbox(label="重なりの内容", interactive=False)
+            with gr.Row(equal_height=True):
+                picked = gr.Markdown("選んだ候補: 1 枚目")
+                variant_id = gr.Textbox(label="差分の ID", placeholder="例: up")
+                variant_label = gr.Textbox(label="差分の表示名", placeholder="例: 上げる")
+                btn_adopt = gr.Button("✔ 選んだ候補を採用")
+            with gr.Accordion("部位どうしの重なりチェック", open=False):
+                with gr.Row():
+                    overlap_img = gr.Image(label="重なり（赤）", interactive=False, type="pil", height=360,
+                                           format="png")
+                    overlap_txt = gr.Textbox(label="重なりの内容", interactive=False, lines=6)
 
             def do_add_slot(sid, label):
                 try:
                     if len(ws.project.slots) >= MAX_SLOTS:
-                        raise ValueError(f"スロットは {MAX_SLOTS} 個までです")
+                        raise ValueError(f"部位は {MAX_SLOTS} 個までです")
                     ws.add_slot((sid or "").strip(), (label or "").strip())
-                    return gr.update(choices=slot_choices(), value=sid.strip()), "スロットを追加しました"
+                    return gr.update(choices=slot_choices(), value=sid.strip()), "部位を追加しました"
                 except _EXPECTED as e:
                     return gr.update(), _msg(e)
 
@@ -180,7 +269,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
             def do_run(slot_id, ed, text, sd, n):
                 try:
                     if not slot_id:
-                        raise ValueError("スロットを選んでください")
+                        raise ValueError("部位を選んでください")
                     if not (text or "").strip():
                         raise ValueError("指示文を書いてください")
                     mask = mask_from_editor(ed, size=size)
@@ -200,7 +289,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
                         raise ValueError("先に描き直してください")
                     vid, label = (vid or "").strip(), (label or "").strip()
                     if not vid or not label:
-                        raise ValueError("バリエーション ID と表示名を入れてください")
+                        raise ValueError("差分の ID と差分の表示名を入れてください")
                     ws.adopt(slot_id, vid, label, job, int(idx))
                     img, texts = ws.overlap_view()
                     note = "重なりがあります。マスクを直してください" if texts else ""
@@ -219,19 +308,23 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
         # ------------------------------------------------------------ 組み合わせ
         with gr.Tab("組み合わせ") as combo_tab:
-            bg3 = gr.Radio(list(BACKGROUNDS), value="白", label="背景")
-            # A fixed pool of dropdowns; slot i uses dropdown i, the rest stay hidden.
-            combo_dds: list[Any] = []
-            with gr.Row():
-                for i in range(MAX_SLOTS):
-                    s = ws.project.slots[i] if i < len(ws.project.slots) else None
-                    combo_dds.append(gr.Dropdown(
-                        choices=variant_choices(s.id) if s else [], value="default" if s else None,
-                        label=s.label if s else f"スロット {i + 1}", visible=s is not None,
-                        interactive=True, min_width=120))
-            combo_img = gr.Image(label="プレビュー", interactive=False, type="pil", height=560, format="png")
-            btn_check = gr.Button("全組チェック", variant="primary")
-            check_table = gr.Dataframe(headers=_CHECK_HEADERS, interactive=False, wrap=True)
+            with _two_columns():
+                with gr.Column(scale=2, elem_classes="tm-left"):
+                    gr.Markdown("部位ごとに差分を選ぶと、右に重ねた結果が出ます。", elem_classes="tm-hint")
+                    # A fixed pool of dropdowns; slot i uses dropdown i, the rest stay hidden.
+                    combo_dds: list[Any] = []
+                    for i in range(MAX_SLOTS):
+                        s = ws.project.slots[i] if i < len(ws.project.slots) else None
+                        combo_dds.append(gr.Dropdown(
+                            choices=variant_choices(s.id) if s else [], value="default" if s else None,
+                            label=s.label if s else f"部位 {i + 1}", visible=s is not None,
+                            interactive=True))
+                    bg3 = gr.Radio(list(BACKGROUNDS), value="白", label="プレビューの背景")
+                    btn_check = gr.Button("🔍 全組チェック", variant="primary", size="lg")
+                    check_table = gr.Dataframe(headers=_CHECK_HEADERS, interactive=False, wrap=True)
+                with gr.Column(scale=3, elem_classes="tm-right"):
+                    combo_img = gr.Image(label="プレビュー", interactive=False, type="pil", height=640,
+                                         format="png")
 
             def selection_of(vals) -> dict[str, str]:
                 return {s.id: (v or "default") for s, v in zip(ws.project.slots, vals)}
@@ -278,14 +371,22 @@ def build_app(ws: Workspace) -> gr.Blocks:
             btn_check.click(do_check, None, [check_table, status])
 
         # ------------------------------------------------------------ 書き出し
-        with gr.Tab("書き出し"):
-            gr.Markdown("全組チェックに合格すると、PSD と manifest.json を書き出します。重なりがあると止まります。")
-            with gr.Row():
-                btn_export = gr.Button("PSD と manifest を書き出す", variant="primary")
-                btn_open = gr.Button("出力フォルダを開く")
-            out_folder = gr.Textbox(label="出力フォルダ", interactive=False)
-            out_files = gr.File(label="書き出したファイル", file_count="multiple", interactive=False)
-            out_checks = gr.Dataframe(headers=_CHECK_HEADERS, interactive=False, wrap=True)
+        with gr.Tab("書き出し") as export_tab:
+            with _two_columns():
+                with gr.Column(scale=2, elem_classes="tm-left"):
+                    gr.Markdown("全組チェックに合格すると、**PSD**（YMM4 でそのまま使える）と manifest.json を"
+                                "書き出します。部位どうしが重なっていると止まります。", elem_classes="tm-hint")
+                    with gr.Row():
+                        btn_export = gr.Button("📦 PSD を書き出す", variant="primary", size="lg", scale=1,
+                                               elem_id="tm-export")
+                        btn_open = gr.Button("📂 出力フォルダを開く", size="md", scale=1, elem_id="tm-open")
+                    out_folder = gr.Textbox(label="出力フォルダ", interactive=False)
+                    out_files = gr.File(label="書き出したファイル", file_count="multiple", interactive=False,
+                                        height=120)
+                    out_checks = gr.Dataframe(headers=_CHECK_HEADERS, interactive=False, wrap=True)
+                with gr.Column(scale=3, elem_classes="tm-right"):
+                    export_img = gr.Image(label="PSD の初期表示（各部位の既定）", interactive=False, type="pil",
+                                          height=640, format="png")
 
             def do_export():
                 try:
@@ -309,8 +410,16 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     return f"開きました: {path}"
                 return f"出力フォルダ: {path}"
 
+            def export_preview():
+                """Display only: the picture YMM4 shows first (every part at its default)."""
+                try:
+                    return ws.preview(None, "市松") if ws.has_base() else None
+                except _EXPECTED:
+                    return None
+
             btn_export.click(do_export, None, [out_folder, out_files, out_checks, status])
             btn_open.click(do_open, out_folder, status)
+            export_tab.select(export_preview, None, export_img)
 
         # R7.2: reopening the page shows what the folder already holds
         app.load(lambda bg: base_or_none(bg), bg1, base_img)
@@ -346,7 +455,8 @@ def main(argv: list[str] | None = None) -> int:
             ws.estimator = OnnxAlphaEstimator(model)
         except Exception as exc:  # keep the opaque base; the button says why
             print(f"背景分離モデルを使えません: {exc}", file=sys.stderr)
-    build_app(ws).launch(server_name="127.0.0.1", server_port=args.port, allowed_paths=[str(folder.resolve())])
+    build_app(ws).launch(server_name="127.0.0.1", server_port=args.port, allowed_paths=[str(folder.resolve())],
+                         theme=THEME, css=CSS, head=HEAD)
     return 0
 
 

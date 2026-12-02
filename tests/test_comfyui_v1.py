@@ -249,3 +249,14 @@ def test_workspace_switch_backend(comfy, tmp_path):
         ws.switch_backend("comfyui", f"http://127.0.0.1:{_closed_port()}")
     assert isinstance(ws.backend, ComfyUIBackend) and ws.project.backend.url == comfy.url
     assert ws.switch_backend("mock") == "バックエンド: モック"
+
+
+def test_ui_backend_button(comfy, tmp_path):
+    ui = pytest.importorskip("tachiemaker.ui")
+    ws = Workspace.create(tmp_path, "d", W, H)
+    app = ui.build_app(ws)
+    do_backend = next(f.fn for f in app.fns.values() if f.name == "do_backend")
+    kind, loras, msg = do_backend("comfyui", comfy.url)
+    assert "ComfyUI" in msg and "style-a.safetensors" in loras["choices"][1]
+    kind, _, msg = do_backend("comfyui", f"http://127.0.0.1:{_closed_port()}")
+    assert "接続できません" in msg and "変えていません" in msg and kind["value"] == "comfyui"

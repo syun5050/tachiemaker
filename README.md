@@ -57,7 +57,51 @@ ignored by Git. See .gitignore for the exact rules.
 
 ## Usage
 
-<!-- Usage documentation is intentionally blank for now. -->
+<!-- The full usage guide is written in task 15. -->
+
+### ComfyUI backend (MOSS-Image edit)
+
+The app can send redraws to a ComfyUI server. The bundled workflows are in
+`src/tachiemaker/backends/workflows/`:
+
+| File | Use |
+| --- | --- |
+| `moss_edit_api.json` | Redraw (MOSS-Image SFT + edit LoRA) |
+| `moss_base_api.json` | Base picture generation |
+| `injection_table.json` | Where prompt, negative, seed, LoRA, strength, image, mask and batch go |
+
+Set the server in the 基準絵 tab (backend `comfyui` and its URL), or in
+`project.yaml`:
+
+```yaml
+backend:
+  kind: comfyui
+  url: "http://127.0.0.1:8188"
+  # Optional: your own workflow and table, relative to the project folder.
+  # edit_workflow: workflows/my_edit.json
+  # injection_table: workflows/my_table.json
+  timeout_s: 600
+```
+
+The models named in the workflow must be on the ComfyUI side. A style LoRA
+is picked from the server's LoRA list; "none" runs the LoRA slot at strength 0.
+
+#### Draw the mask big enough
+
+MOSS redraws the **whole picture**. Tachiemaker then keeps only the part
+inside your mask and leaves every pixel outside it exactly as in the base
+picture. Anything the model draws outside the mask is thrown away.
+
+So the mask must cover **where the part will be after the change**, not only
+where it is now:
+
+- Raising an arm: paint the old arm **and** the area the raised arm and hand
+  will reach. Otherwise the new arm is cut off at the mask edge.
+- Pulling a leg back: paint both the old leg and where the moved leg and foot
+  will stand.
+- If that area runs into another slot's area (for example a hand over the
+  face), the overlap check stops export. Make the masks smaller, or merge the
+  two slots into one.
 
 ## License
 
