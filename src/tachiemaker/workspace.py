@@ -79,9 +79,13 @@ def mask_from_editor(value: Any, size: tuple[int, int] | None = None) -> Image.I
     else:
         mask = Image.fromarray(np.asarray(value)).convert("L")
     if size is not None and mask.size != size:
-        raise ValueError(
-            f"マスクの寸法 {mask.size[0]}x{mask.size[1]} が基準絵 {size[0]}x{size[1]} と違います"
-        )
+        mw, mh = mask.size
+        if abs(mw * size[1] - mh * size[0]) <= 0.01 * size[0] * size[1]:
+            mask = mask.resize(size, Image.Resampling.NEAREST)  # editor canvas at another scale
+        else:
+            raise ValueError(
+                f"マスクの寸法 {mask.size[0]}x{mask.size[1]} が基準絵 {size[0]}x{size[1]} と違います"
+            )
     if mask.getbbox() is None:
         raise ValueError("マスクが空です。描き直す範囲を塗ってください")
     return mask
@@ -94,6 +98,7 @@ class Workspace:
         self.backend: EditBackend = backend or make_backend(project, self.folder)
         self.estimator: Any = None  # optional AlphaEstimator (matte.OnnxAlphaEstimator)
         self.last_mask_note = ""  # which mask the last redraw used (Ming or painted)
+        self.matte_hint = ""  # where the matte model was looked for (shown when it is missing)
 
     # -- open / create -------------------------------------------------------------
     @classmethod
@@ -110,8 +115,33 @@ class Workspace:
         save_project(self.project, self.folder)
 
     # -- 基準絵 ----------------------------------------------------------------
+    def has_variants(self) -> bool:
+        return any(v.id != "default" for s in self.project.slots for v in s.variants)
+
     def import_base(self, src: str | Path) -> dict[str, Any]:
-        return parts.import_base(self.folder, src, self.project)
+        """Import the base picture. When its size differs from the canvas and no part
+        has been made yet, the canvas follows the picture (``info["canvas_changed"]``).
+        After parts exist the size must match (the parts would no longer line up)."""
+        with Image.open(src) as im:
+            size = im.size
+        old = (self.project.canvas.width, self.project.canvas.height)
+        changed = False
+        if size != old:
+            if self.has_variants():
+                raise parts.PartsError(
+                    f"絵の大きさ {size[0]}x{size[1]} がプロジェクト {old[0]}x{old[1]} と違います。"
+                    "パーツを作った後は大きさを変えられません。"
+                    f"{old[0]}x{old[1]} の絵を選ぶか、新しいプロジェクトを作ってください")
+            self.project.canvas.width, self.project.canvas.height = size
+            self.save()
+            changed = True
+        info = dict(parts.import_base(self.folder, src, self.project))
+        info["canvas_changed"] = changed
+        info["old_canvas"] = list(old)
+        return info
+
+    def canvas_size(self) -> tuple[int, int]:
+        return (self.project.canvas.width, self.project.canvas.height)
 
     def has_base(self) -> bool:
         return (self.folder / "base" / "base_rgba.png").is_file()
@@ -119,7 +149,9 @@ class Workspace:
     def cut_background(self) -> str:
         """Make the transparent base (R1.3). Returns a message; keeps the opaque base on failure."""
         if self.estimator is None:
-            return "背景分離モデルが未設定のため、不透明のまま使います"
+            raise parts.PartsError(
+                "背景分離モデルが見つからないので透過できません。"
+                f"{self.matte_hint or 'models/anime-seg/isnetis.onnx'} を置いてから起動し直してください")
         made = [f"{s.id}/{v.id}" for s in self.project.slots for v in s.variants if v.id != "default"]
         if made:
             raise parts.PartsError(
@@ -134,7 +166,9 @@ class Workspace:
         out[:, :, 3] = a
         parts.set_base_rgba(self.folder, compose.to_image(out))
         clear = int((a == 0).sum())
-        return f"透過版を作りました（透明 {clear} 画素、半透明 {int(((a > 0) & (a < 255)).sum())} 画素）"
+        share = 100.0 * clear / a.size
+        return (f"背景を透過しました（背景 {share:.0f}% を透明に、半透明 {int(((a > 0) & (a < 255)).sum())} 画素）。"
+                "右の絵は市松模様の上に出しています")
 
     def base_preview(self, background: str = "白") -> Image.Image:
         return on_background(compose.to_image(parts.load_base(self.folder)), background)
@@ -221,20 +255,29 @@ class Workspace:
         from .backends.comfyui import ComfyUIBackend
         from .backends.ming import MingLayerClient
 
-        if not isinstance(self.backend, ComfyUIBackend):
-            raise BackendError("Ming は ComfyUI でだけ使えます（今は mock）。今までどおりマスクを塗って作れます")
+        # Ming only runs on ComfyUI. With the mock redraw engine selected, Ming still
+        # goes to the ComfyUI URL in the settings (the redraw engine is not changed).
+        comfy = self.backend if isinstance(self.backend, ComfyUIBackend) else None
+        if comfy is None:
+            try:
+                comfy = ComfyUIBackend(self.project.backend.url, timeout_s=self.project.backend.timeout_s)
+            except BackendError as exc:
+                raise BackendError(f"パーツに分けられません: {exc}") from exc
         base = parts.load_base(self.folder)
         if base[:, :, 3].min() == 255:
-            raise parts.PartsError("先に「背景を透過する」で透過済みの基準絵を作ってください")
-        client = MingLayerClient(self.backend)
-        self.backend.ping()
-        client.preflight()
+            raise parts.PartsError("パーツに分けられません: 先に「背景を透過する」を押して、透過した基準絵を作ってください")
+        try:
+            client = MingLayerClient(comfy)
+            comfy.ping()
+            client.preflight()
+        except BackendError as exc:
+            raise BackendError(f"パーツに分けられません: {exc}") from exc
         prompt = prompt if prompt and prompt.strip() else mingparts.default_prompt()
         layers, seconds = client.decompose(compose.to_image(base), prompt, seed)
         return self.store_split(layers, {
             "seconds": round(seconds, 1), "prompt": prompt, "seed": int(seed),
             "workflow": client.path.name, "workflow_sha256": client.workflow_sha256,
-            "models": client.models(), "url": self.backend.url,
+            "models": client.models(), "url": comfy.url, "ming_size": list(client.work_size(base.shape[1], base.shape[0])),
         })
 
     def store_split(self, layers: list[Image.Image], meta: dict[str, Any]) -> tuple[Image.Image, str]:

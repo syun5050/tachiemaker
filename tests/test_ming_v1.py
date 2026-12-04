@@ -174,7 +174,13 @@ def test_ming_flow_to_parts_psd(tmp_path):
 
 def test_without_ming_nothing_changes(tmp_path):
     ws = make_ws(tmp_path, split=False)
-    with pytest.raises(BackendError, match="ComfyUI"):
+    import socket
+
+    with socket.socket() as s:  # a port nobody listens on (never the real ComfyUI)
+        s.bind(("127.0.0.1", 0))
+        closed = s.getsockname()[1]
+    ws.project.backend.url = f"http://127.0.0.1:{closed}"
+    with pytest.raises(BackendError, match="パーツに分けられません: ComfyUI"):
         ws.split_parts()
     assert not (tmp_path / "ming").exists()
     assert ws.ming() is None and not ws.ming_handles("right-arm")
@@ -233,7 +239,8 @@ class StubComfy:
 
     def run(self, graph, output_node, timeout_s=None):
         self.graphs.append((graph, output_node, timeout_s))
-        return [Image.new("RGBA", (832, 1216)) for _ in range(11)]
+        w, h = graph["66"]["inputs"]["width"], graph["66"]["inputs"]["height"]
+        return [Image.new("RGBA", (w, h)) for _ in range(11)]
 
 
 def test_ming_client_puts_values_where_the_table_says():
@@ -253,6 +260,15 @@ def test_ming_client_puts_values_where_the_table_says():
     assert graph["49"]["inputs"]["image"].startswith("tachiemaker/ming-base-")
     assert graph["21"]["inputs"]["steps"] == 12 and graph["63"]["inputs"]["cfg"] == 2.0
     assert comfy.uploaded.mode == "RGB" and comfy.uploaded.getpixel((0, 0)) == (255, 255, 255)
+    # any picture size: same shape as the picture, about 832x1216 pixels, multiples of 16
+    assert client.work_size(832, 1216) == (832, 1216)
+    assert client.work_size(1024, 1536) == (816, 1232)
+    assert graph["66"]["inputs"]["width"] == graph["74"]["inputs"]["width"] == graph["42"]["inputs"]["width"]
+    layers, _ = client.decompose(Image.new("RGBA", (1024, 1536)), "P")
+    assert layers[0].size == (816, 1232)
+    g2 = comfy.graphs[-1][0]
+    assert (g2["66"]["inputs"]["width"], g2["66"]["inputs"]["height"]) == (816, 1232)
+    assert (g2["74"]["inputs"]["width"], g2["42"]["inputs"]["height"]) == (816, 1232)
     missing = StubComfy(classes - {"EmptyQwenImageLayeredLatentImage"})
     with pytest.raises(BackendError, match="EmptyQwenImageLayeredLatentImage"):
         MingLayerClient(missing).preflight()  # type: ignore[arg-type]

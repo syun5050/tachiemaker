@@ -1,4 +1,4 @@
-"""UI wiring checks that run in-process (no browser, no GPU)."""
+﻿"""UI wiring checks that run in-process (no browser, no GPU)."""
 
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ def test_cut_background_refused_after_parts(ws):
             return np.ones(rgb.shape[:2], dtype=np.float32), {}
 
     ws.estimator = Fake()
-    assert "透過版を作りました" in ws.cut_background()
+    assert "背景を透過しました" in ws.cut_background()
     res = ws.redraw("face", _mask(20, 4, 50, 30), "笑顔")
     ws.adopt("face", "smile", "笑顔", res.job_id, 0)
     with pytest.raises(parts.PartsError):

@@ -143,6 +143,11 @@ def build_app(ws: Workspace) -> gr.Blocks:
     def check_rows(items) -> list[list[str]]:
         return [[i.name, "OK" if i.ok else "NG", i.detail] for i in items]
 
+    def canvas_note() -> str:
+        w, h = ws.canvas_size()
+        return (f"**キャンバス {w} × {h}**　PNG / JPEG を選んでください。"
+                "パーツを作る前なら、違う大きさの絵に合わせてキャンバスを変えます。")
+
     with gr.Blocks(title="Tachiemaker") as app:
         gr.HTML(HERO)
         status = gr.Textbox(show_label=False, interactive=False, elem_id="tm-status", lines=1, max_lines=2,
@@ -152,8 +157,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
         with gr.Tab("基準絵"):
             with _two_columns():
                 with gr.Column(scale=2, elem_classes="tm-left"):
-                    gr.Markdown(f"**キャンバス {size[0]} × {size[1]}**　同じ寸法の PNG / JPEG を選んでください。",
-                                elem_classes="tm-hint")
+                    canvas_md = gr.Markdown(canvas_note(), elem_classes="tm-hint")
                     base_file = gr.File(label="基準絵（PNG / JPEG）", file_types=[".png", ".jpg", ".jpeg"],
                                         type="filepath", height=160)
                     bg1 = gr.Radio(list(BACKGROUNDS), value="白", label="プレビューの背景")
@@ -184,21 +188,35 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
             def do_import(path, bg):
                 if not path:
-                    return gr.update(), ""
+                    return gr.update(), gr.update(), ""
                 try:
                     info = ws.import_base(path)
-                    return ws.base_preview(bg), f"基準絵を取り込みました（{info['width']}x{info['height']}）"
+                    msg = f"基準絵を取り込みました（{info['width']}x{info['height']}）"
+                    if info.get("canvas_changed"):
+                        old = info["old_canvas"]
+                        msg += f"。キャンバスを {old[0]}x{old[1]} から {info['width']}x{info['height']} に変えました"
+                    if info["width"] % 16 or info["height"] % 16:
+                        msg += "。注意: 幅と高さが16の倍数でないので、ComfyUI では描き直せません"
+                    msg += "。次は「✂ 背景を透過する」を押してください"
+                    gr.Info(msg)
+                    return ws.base_preview(bg), canvas_note(), msg
                 except _EXPECTED as e:
-                    return base_or_none(bg), _msg(e)
+                    gr.Warning(_msg(e))
+                    return base_or_none(bg), gr.update(), _msg(e)
 
             def do_bg(bg):
                 return base_or_none(bg)
 
             def do_cut(bg):
                 try:
-                    return ws.base_preview(bg), ws.cut_background()
+                    if not ws.has_base():
+                        raise ValueError("先に基準絵を取り込んでください")
+                    msg = ws.cut_background()
+                    gr.Info(msg)
+                    return ws.base_preview("市松"), msg, gr.update(value="市松")
                 except _EXPECTED as e:
-                    return base_or_none(bg), _msg(e)
+                    gr.Warning(_msg(e))
+                    return base_or_none(bg), _msg(e), gr.update()
 
             def do_backend(kind, url):
                 try:
@@ -216,9 +234,9 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return _msg(e)
 
-            base_file.upload(do_import, [base_file, bg1], [base_img, status])
+            base_file.upload(do_import, [base_file, bg1], [base_img, canvas_md, status])
             bg1.change(do_bg, bg1, base_img)
-            btn_cut.click(do_cut, bg1, [base_img, status])
+            btn_cut.click(do_cut, bg1, [base_img, status, bg1])
             btn_backend.click(do_backend, [backend_kind, backend_url], [backend_kind, lora_dd, status])
             btn_style.click(do_style, [lora_dd, lora_strength], status)
 
@@ -275,7 +293,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
             def do_load_base():
                 if not ws.has_base():
                     return gr.update(), "先に基準絵を取り込んでください"
-                return {"background": ws.base_preview("白"), "layers": [], "composite": None}, "基準絵を読み込みました"
+                return (gr.update(value={"background": ws.base_preview("白"), "layers": [], "composite": None},
+                                  canvas_size=ws.canvas_size()), "基準絵を読み込みました")
 
             def do_run(slot_id, ed, text, sd, n):
                 try:
@@ -284,7 +303,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     if not (text or "").strip():
                         raise ValueError("指示文を書いてください")
                     try:
-                        mask = mask_from_editor(ed, size=size)
+                        mask = mask_from_editor(ed, size=ws.canvas_size())
                     except ValueError:
                         if not ws.ming_handles(slot_id):
                             raise
@@ -318,9 +337,12 @@ def build_app(ws: Workspace) -> gr.Blocks:
             def do_split(text, sd):
                 try:
                     sheet, msg = ws.split_parts(text, int(sd or 0))
+                    gr.Info(msg)
                     return sheet, gr.update(choices=slot_choices()), msg
                 except _EXPECTED as e:  # no Ming: nothing changed, the old way still works
-                    return gr.update(), gr.update(), _msg(e) + "（今までどおりの動きのままです）"
+                    msg = _msg(e) + "（何も変えていません。マスクを塗る今までの方法は使えます）"
+                    gr.Warning(msg)
+                    return gr.update(), gr.update(), msg
 
             slot_added = btn_slot.click(do_add_slot, [new_slot_id, new_slot_label], [slot_dd, status])
             split_done = btn_split.click(do_split, [ming_prompt, ming_seed], [base_img, slot_dd, status])
@@ -449,31 +471,87 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
         # R7.2: reopening the page shows what the folder already holds
         app.load(lambda bg: base_or_none(bg), bg1, base_img)
+        # Slots added after start (目・眉・口 from パーツに分ける) must be selectable after a page reload.
+        app.load(lambda: gr.update(choices=slot_choices()), None, slot_dd)
     return app
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]  # src/tachiemaker/ui.py -> repository
+DEFAULT_MATTE = "models/anime-seg/isnetis.onnx"
+PORT_RANGE = range(7860, 7960)
+
+
+def port_free(port: int, host: str = "127.0.0.1") -> bool:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((host, port))
+        except OSError:
+            return False
+    return True
+
+
+def pick_port(wanted: int | None) -> int:
+    """``wanted`` when given (error if busy); otherwise the first free port from 7860."""
+    if wanted is not None:
+        if not port_free(wanted):
+            raise OSError(f"ポート {wanted} は使用中です（前に開いた画面が残っていませんか）。"
+                          "--port を外すと空いているポートを自動で選びます")
+        return wanted
+    for port in PORT_RANGE:
+        if port_free(port):
+            return port
+    raise OSError(f"ポート {PORT_RANGE.start}〜{PORT_RANGE.stop - 1} がすべて使用中です")
+
+
+def matte_path(arg: str) -> Path:
+    """The matte model: as given, else next to the repository (works from any folder)."""
+    p = Path(arg)
+    if p.is_file() or p.is_absolute():
+        return p
+    return REPO_ROOT / p
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(prog="python -m tachiemaker.ui")
     p.add_argument("folder")
-    p.add_argument("--create", nargs=3, metavar=("NAME", "WIDTH", "HEIGHT"))
-    p.add_argument("--port", type=int, default=7860)
-    p.add_argument("--matte-model", default="models/anime-seg/isnetis.onnx",
+    p.add_argument("--create", nargs="+", metavar="NAME [WIDTH HEIGHT]",
+                   help="プロジェクトを作る（幅・高さは省略可。基準絵を取り込むと絵の大きさに合わせます）")
+    p.add_argument("--port", type=int, default=None, help="省略すると 7860 から空いているポートを選ぶ")
+    p.add_argument("--open", action="store_true", help="ブラウザを自動で開く")
+    p.add_argument("--matte-model", default=DEFAULT_MATTE,
                    help="背景分離モデル（無ければ透過版は作らない）")
     args = p.parse_args(argv)
     folder = Path(args.folder)
+    try:
+        port = pick_port(args.port)  # before creating anything, so a failed start leaves no files
+    except OSError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if args.create:
-        if (folder / PROJECT_FILE).is_file():
-            print(f"{folder} には既に {PROJECT_FILE} があります。--create を外して開いてください", file=sys.stderr)
+        if len(args.create) not in (1, 3):
+            print("--create は NAME か NAME WIDTH HEIGHT で指定してください", file=sys.stderr)
             return 1
-        name, w, h = args.create
-        ws = Workspace.create(folder, name, int(w), int(h))
+        name = args.create[0]
+        w, h = (int(args.create[1]), int(args.create[2])) if len(args.create) == 3 else (832, 1216)
+        if (folder / PROJECT_FILE).is_file():
+            print(f"{folder} には既にプロジェクトがあるので、それを開きます", file=sys.stderr)
+            ws = Workspace.open(folder)
+        else:
+            ws = Workspace.create(folder, name, w, h)
+            try:  # a new project uses ComfyUI when it is running and ready; else the mock
+                print(ws.switch_backend("comfyui"))
+            except Exception as exc:
+                print(f"描き直しエンジンはモックにしました（ComfyUI を使えません: {exc}）", file=sys.stderr)
     elif (folder / PROJECT_FILE).is_file():
         ws = Workspace.open(folder)
     else:
-        print(f"{folder} に {PROJECT_FILE} がありません。--create NAME WIDTH HEIGHT で作ってください", file=sys.stderr)
+        print(f"{folder} に {PROJECT_FILE} がありません。--create NAME で作ってください", file=sys.stderr)
         return 1
-    model = Path(args.matte_model)
+    model = matte_path(args.matte_model)
+    ws.matte_hint = str(model)
     if model.is_file():
         try:
             from .matte import OnnxAlphaEstimator
@@ -481,8 +559,11 @@ def main(argv: list[str] | None = None) -> int:
             ws.estimator = OnnxAlphaEstimator(model)
         except Exception as exc:  # keep the opaque base; the button says why
             print(f"背景分離モデルを使えません: {exc}", file=sys.stderr)
-    build_app(ws).launch(server_name="127.0.0.1", server_port=args.port, allowed_paths=[str(folder.resolve())],
-                         theme=THEME, css=CSS, head=HEAD)
+    else:
+        print(f"背景分離モデルがありません: {model}（「背景を透過する」は使えません）", file=sys.stderr)
+    print(f"Tachiemaker: http://127.0.0.1:{port}  （プロジェクト: {folder.resolve()}）", flush=True)
+    build_app(ws).launch(server_name="127.0.0.1", server_port=port, allowed_paths=[str(folder.resolve())],
+                         theme=THEME, css=CSS, head=HEAD, inbrowser=args.open)
     return 0
 
 

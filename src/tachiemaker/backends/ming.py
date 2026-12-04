@@ -21,7 +21,7 @@ from typing import Any
 from PIL import Image
 
 from .base import BackendError
-from .comfyui import MODEL_INPUTS, ComfyUIBackend, Injection, _choices, bundled_path
+from .comfyui import MODEL_INPUTS, SIZE_STEP, ComfyUIBackend, Injection, _choices, bundled_path
 
 MING_WORKFLOW = "ming_layer_api.json"
 MING_LAYERS = 11
@@ -51,10 +51,31 @@ class MingLayerClient:
         self.workflow_sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
 
     def size(self) -> tuple[int, int]:
+        """The size the bundled workflow was made for (832x1216)."""
         for node in self.graph.values():
             if node.get("class_type") == "EmptyQwenImageLayeredLatentImage":
                 return int(node["inputs"]["width"]), int(node["inputs"]["height"])
         raise BackendError("Ming のワークフローにレイヤー用の潜在ノードがありません")
+
+    def work_size(self, width: int, height: int) -> tuple[int, int]:
+        """Ming's size for a ``width`` x ``height`` picture: the same shape, about as
+        many pixels as the workflow size (so VRAM and time stay about the same),
+        both sides a multiple of 16."""
+        if width <= 0 or height <= 0:
+            raise BackendError(f"絵の大きさが変です: {width}x{height}")
+        w0, h0 = self.size()
+        if width * h0 == height * w0:
+            return w0, h0
+        scale = ((w0 * h0) / (width * height)) ** 0.5
+        w = max(SIZE_STEP, int(round(width * scale / SIZE_STEP)) * SIZE_STEP)
+        h = max(SIZE_STEP, int(round(height * scale / SIZE_STEP)) * SIZE_STEP)
+        return w, h
+
+    def _set_size(self, graph: dict[str, Any], w: int, h: int) -> None:
+        for node in graph.values():
+            if node.get("class_type") in ("EmptyQwenImageLayeredLatentImage", "ImageScale", "ModelSamplingFlux"):
+                node["inputs"]["width"] = w
+                node["inputs"]["height"] = h
 
     def models(self) -> list[str]:
         names = []
@@ -98,6 +119,8 @@ class MingLayerClient:
         t0 = time.monotonic()
         name = self.comfy.upload(flat, f"ming-base-{uuid.uuid4().hex[:8]}.png")
         graph = copy.deepcopy(self.graph)
+        size = self.work_size(*rgba.size)
+        self._set_size(graph, *size)
         self.inj.put(graph, "image", name)
         self.inj.put(graph, "prompt", prompt)
         self.inj.put(graph, "seed", int(seed))
@@ -105,10 +128,9 @@ class MingLayerClient:
         seconds = time.monotonic() - t0
         if len(images) != MING_LAYERS:
             raise BackendError(f"Ming のレイヤーが {len(images)} 枚でした（{MING_LAYERS} 枚のはず）")
-        size = self.size()
         for i, im in enumerate(images, start=1):
             if im.size != size:
-                raise BackendError(f"Ming のレイヤー {i} の寸法 {im.size} がワークフローの {size} と違います")
+                raise BackendError(f"Ming のレイヤー {i} の寸法 {im.size} が送った {size} と違います")
         def with_alpha(im: Image.Image) -> Image.Image:
             if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
                 return im.convert("RGBA")

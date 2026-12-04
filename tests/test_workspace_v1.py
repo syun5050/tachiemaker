@@ -33,7 +33,8 @@ def test_four_tabs_to_the_end(tmp_path):
     ws.import_base(tmp_path / "in.png")
     assert ws.base_preview("白").size == (W, H)
     assert ws.base_preview("市松").size == (W, H)
-    assert "未設定" in ws.cut_background()
+    with pytest.raises(Exception, match="見つからない"):
+        ws.cut_background()
     loras = ws.list_loras()
     ws.set_style(loras[0], 0.8)
     with pytest.raises(Exception):
@@ -92,3 +93,32 @@ def test_mask_from_editor_variants():
         mask_from_editor(_mask(1, 1, 5, 5), size=(W + 1, H))
     with pytest.raises(ValueError):
         mask_from_editor(None)
+
+
+def test_import_follows_the_picture_size_until_parts_exist(tmp_path):
+    ws = Workspace.create(tmp_path, "demo", 40, 50)  # not the picture's size
+    _src(tmp_path / "in.png")
+    info = ws.import_base(tmp_path / "in.png")
+    assert info["canvas_changed"] and ws.canvas_size() == (W, H)
+    assert Workspace.open(tmp_path).canvas_size() == (W, H)
+    res = ws.redraw("face", _mask(24, 2, 52, 22), "x")
+    ws.adopt("face", "smile", "笑顔", res.job_id, 0)
+    Image.new("RGBA", (W * 2, H * 2), (1, 2, 3, 255)).save(tmp_path / "big.png")
+    with pytest.raises(ValueError, match="大きさを変えられません"):
+        ws.import_base(tmp_path / "big.png")
+    assert ws.canvas_size() == (W, H)
+
+
+def test_free_port_is_picked_and_busy_port_is_explained():
+    import socket
+
+    from tachiemaker.ui import pick_port, port_free
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        busy = s.getsockname()[1]
+        assert not port_free(busy)
+        with pytest.raises(OSError, match="使用中"):
+            pick_port(busy)
+    assert port_free(pick_port(None))

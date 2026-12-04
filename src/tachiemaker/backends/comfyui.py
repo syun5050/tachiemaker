@@ -310,6 +310,19 @@ class ComfyUIBackend:
         sub = info.get("subfolder") or ""
         return f"{sub}/{info['name']}" if sub else info["name"]
 
+    def _in_queue(self, pid: str) -> bool:
+        """True when ``pid`` is running or waiting (or the queue cannot be read)."""
+        try:
+            q = self._json("GET", "/queue")
+        except BackendError:
+            return True
+        if not isinstance(q, dict) or not ({"queue_running", "queue_pending"} & set(q)):
+            return True  # a server without /queue: do not guess
+        for item in [*q.get("queue_running", []), *q.get("queue_pending", [])]:
+            if isinstance(item, list) and len(item) > 1 and item[1] == pid:
+                return True
+        return False
+
     def run(self, graph: dict[str, Any], output_node: str, timeout_s: float | None = None) -> list[Image.Image]:
         res = self._json("POST", "/prompt", {"prompt": graph, "client_id": self.client_id})
         if res.get("node_errors"):
@@ -319,6 +332,7 @@ class ComfyUIBackend:
             raise BackendError(f"ComfyUI が prompt_id を返しませんでした: {res}")
         timeout_s = self.timeout_s if timeout_s is None else timeout_s
         deadline = time.monotonic() + timeout_s
+        missing = 0
         while True:
             hist = self._json("GET", f"/history/{urllib.parse.quote(pid)}").get(pid)
             if hist:
@@ -326,11 +340,21 @@ class ComfyUIBackend:
                 if status.get("status_str") == "error":
                     msgs = [m[1].get("exception_message", "") for m in status.get("messages", [])
                             if isinstance(m, list) and len(m) == 2 and m[0] == "execution_error"]
+                    if not msgs and any(isinstance(m, list) and m and m[0] == "execution_interrupted"
+                                        for m in status.get("messages", [])):
+                        raise BackendError("ComfyUI で実行が中断されました（ComfyUI の画面で止めたり消したりしていませんか）")
                     raise BackendError("ComfyUI の実行に失敗しました: " + ("; ".join(msgs) or "理由不明"))
                 if status.get("completed", True) and output_node in hist.get("outputs", {}):
                     break
                 if status.get("completed"):
                     raise BackendError(f"ComfyUI の出力ノード {output_node} に画像がありません")
+            elif not self._in_queue(pid):
+                missing += 1  # neither queued nor finished: removed from the queue
+                if missing >= 3:
+                    raise BackendError("ComfyUI のキューからこの実行が消えました（ComfyUI の画面で消していませんか）。"
+                                       "もう一度押してください")
+            else:
+                missing = 0
             if time.monotonic() > deadline:
                 raise BackendError(f"ComfyUI が {timeout_s:.0f} 秒以内に終わりませんでした")
             time.sleep(self.poll_s)
