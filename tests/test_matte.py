@@ -37,6 +37,16 @@ SAMPLE_PART = (
     / "up.png"
 )
 
+def _needs(*paths: Path):
+    """Skip (not fail) when a generated sample file is absent (git-ignored, made locally)."""
+    missing = [p for p in paths if not p.exists()]
+    return pytest.mark.skipif(
+        bool(missing),
+        reason="必要なファイルがありません（.gitignore で除外された生成物）: "
+        + ", ".join(str(p.relative_to(Path(__file__).resolve().parents[1])) for p in missing),
+    )
+
+
 
 def _run(tmp_path):
     project = tmp_path / "project"
@@ -87,6 +97,7 @@ class _FakeEstimator:
         )
 
 
+@_needs(SAMPLE_PART)
 def test_preserves_existing_part_alpha_and_reuses(tmp_path):
     project, run = _run(tmp_path)
     relative = _copy_part(run)
@@ -207,6 +218,7 @@ def test_model_fingerprint_and_missing_model_errors(tmp_path):
     assert MODEL_SHA256 in str(missing.value)
 
 
+@_needs(SAMPLE_PART)
 def test_state_isolation_and_plan_import_untouched(tmp_path):
     project, run = _run(tmp_path)
     relative = _copy_part(run)
@@ -226,6 +238,7 @@ def test_state_isolation_and_plan_import_untouched(tmp_path):
     assert state["job_id"] == "matte:demo"
 
 
+@_needs(SAMPLE_PART)
 def test_corrupt_matte_jsonl_is_repaired(tmp_path):
     project, run = _run(tmp_path)
     relative = _copy_part(run)
@@ -245,6 +258,7 @@ def test_corrupt_matte_jsonl_is_repaired(tmp_path):
     assert output["sha256"] == sha256_file(second.output_path)
 
 
+@_needs(SAMPLE_PART)
 def test_cli_json_and_reuse(tmp_path, capsys):
     project, run = _run(tmp_path)
     relative = _copy_part(run)
@@ -283,6 +297,7 @@ def test_cli_json_and_reuse(tmp_path, capsys):
 
 
 @pytest.mark.skipif(not MODEL.is_file(), reason="real anime-seg model absent")
+@_needs(SAMPLE_PART)
 def test_real_model_portrait_and_part(tmp_path):
     project, run = _run(tmp_path)
     shutil.copyfile(SAMPLE_IMAGE, run / "raw" / "idle__neutral.png")
@@ -441,6 +456,7 @@ def test_output_collision_is_rejected_before_write(tmp_path, capsys):
     assert not (run / "matte.state.json").exists()
 
 
+@_needs(ROOT / "examples" / "original" / "runs" / "demo" / "matte" / "inspection.json")
 def test_sample_inspection_records_sleeve_fix():
     path = (
         ROOT

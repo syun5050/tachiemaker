@@ -19,6 +19,16 @@ FAKE = ROOT / "tests" / "fake_upstream"
 OFFICIAL = "0123456789abcdef0123456789abcdef01234567"
 REPACK = "2929efe3cdd506c0a430bcfca70a9a8d805cc095"
 
+def _needs(*paths: Path):
+    """Skip (not fail) when a generated sample file is absent (git-ignored, made locally)."""
+    missing = [p for p in paths if not p.exists()]
+    return pytest.mark.skipif(
+        bool(missing),
+        reason="必要なファイルがありません（.gitignore で除外された生成物）: "
+        + ", ".join(str(p.relative_to(Path(__file__).resolve().parents[1])) for p in missing),
+    )
+
+
 
 def _git(args, cwd):
     return subprocess.run(
@@ -104,6 +114,7 @@ def _run(tmp: Path, strength: float, partial: bool = False, wrong_dit=False,
     return result, calls_data, head, fake
 
 
+@_needs(INPUT)
 def test_real_adapter_uses_pinned_api_for_zero_and_active_strength(tmp_path):
     zero, zero_calls, head, fake = _run(tmp_path / "zero", 0.0)
     assert zero["adapters"][0]["loaded"] is False
@@ -143,6 +154,7 @@ def test_real_adapter_uses_pinned_api_for_zero_and_active_strength(tmp_path):
     assert generate["kwargs"]["sizes"] == [[1216, 832]]
 
 
+@_needs(INPUT)
 def test_real_adapter_reports_partial_planned_layers(tmp_path):
     active, _, _, _ = _run(tmp_path / "partial", 1.0, partial=True)
     adapter = active["adapters"][0]
@@ -150,6 +162,7 @@ def test_real_adapter_reports_partial_planned_layers(tmp_path):
     assert adapter["missing_layers"] == ["blocks.1"]
 
 
+@_needs(INPUT)
 def test_wrong_commit_modified_code_and_no_origin_are_stopped(tmp_path):
     with pytest.raises(AssertionError):
         _run(tmp_path / "other", 0.0, expected="f" * 40)
@@ -161,6 +174,7 @@ def test_wrong_commit_modified_code_and_no_origin_are_stopped(tmp_path):
         _run(tmp_path / "no-git", 0.0, no_git=True)
 
 
+@_needs(INPUT)
 def test_base_and_dit_mismatches_are_stopped(tmp_path):
     with pytest.raises(AssertionError):
         _run(tmp_path / "dit", 0.0, wrong_dit=True)

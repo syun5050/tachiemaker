@@ -14,6 +14,16 @@ GEN = Path(__file__).resolve().parents[1] / "examples" / "generate"
 BASE = "0123456789abcdef0123456789abcdef01234567"
 RUNNER = "89abcdef0123456789abcdef0123456789abcdef"
 
+def _needs(*paths: Path):
+    """Skip (not fail) when a generated sample file is absent (git-ignored, made locally)."""
+    missing = [p for p in paths if not p.exists()]
+    return pytest.mark.skipif(
+        bool(missing),
+        reason="必要なファイルがありません（.gitignore で除外された生成物）: "
+        + ", ".join(str(p.relative_to(Path(__file__).resolve().parents[1])) for p in missing),
+    )
+
+
 
 def _copy(tmp_path: Path) -> Path:
     target = tmp_path / "generate"
@@ -41,6 +51,7 @@ def _flaky_runner(root: Path, marker: Path) -> Path:
     return path
 
 
+@_needs(GEN / "runs" / "smoke" / "plan.jsonl")
 def test_success_converts_plan_and_collects_attempt_outputs(tmp_path):
     root = _copy(tmp_path)
     result = _run(root, "idle__neutral")
@@ -79,6 +90,7 @@ def test_success_converts_plan_and_collects_attempt_outputs(tmp_path):
     assert again.image_sha256 == result.image_sha256
 
 
+@_needs(GEN / "runs" / "smoke" / "plan.jsonl")
 def test_failed_candidate_gets_second_attempt_and_other_outputs_survive(tmp_path):
     root = _copy(tmp_path)
     marker = tmp_path / "failed.once"
@@ -104,6 +116,7 @@ def test_failed_candidate_gets_second_attempt_and_other_outputs_survive(tmp_path
     assert sha256_file(a.image) == a_hash
 
 
+@_needs(GEN / "runs" / "smoke" / "plan.jsonl")
 def test_version_shape_key_and_zero_layer_failures(tmp_path):
     # Base revision mismatch.
     root = _copy(tmp_path / "base")
@@ -143,6 +156,7 @@ def test_version_shape_key_and_zero_layer_failures(tmp_path):
         _run(root, "idle__neutral")
 
 
+@_needs(GEN / "runs" / "smoke" / "plan.jsonl")
 def test_runner_commit_and_multiple_adapter_failures(tmp_path):
     # Result reports a different runner commit.
     root = _copy(tmp_path / "runner")
@@ -164,6 +178,7 @@ def test_runner_commit_and_multiple_adapter_failures(tmp_path):
         _run(root, "idle__neutral")
 
 
+@_needs(GEN / "runs" / "smoke" / "plan.jsonl")
 def test_strength_zero_is_recorded_as_bypass_control(tmp_path):
     root = _copy(tmp_path)
     result = _run(root, "idle__neutral", strength=0.0)
@@ -174,6 +189,7 @@ def test_strength_zero_is_recorded_as_bypass_control(tmp_path):
     assert result.image.is_file()
 
 
+@_needs(GEN / "runs" / "smoke" / "plan.jsonl")
 def test_quantized_mode_is_distinct_from_not_loaded(tmp_path):
     root = _copy(tmp_path)
     path = root / "runner.json"
@@ -188,6 +204,7 @@ def test_quantized_mode_is_distinct_from_not_loaded(tmp_path):
     assert attempt["bypassed_layers"] == 2
 
 
+@_needs(GEN / "runs" / "smoke" / "plan.jsonl")
 def test_partial_planned_layers_hold_acceptance(tmp_path):
     root = _copy(tmp_path)
     path = root / "runner.json"
@@ -202,6 +219,7 @@ def test_partial_planned_layers_hold_acceptance(tmp_path):
     assert "一部が未適用" in attempt["error"]
 
 
+@_needs(GEN / "runs" / "smoke" / "plan.jsonl")
 def test_trainer_python_placeholder_is_used(tmp_path):
     root = _copy(tmp_path)
     spec = json.loads((root / "runner.json").read_text(encoding="utf-8"))

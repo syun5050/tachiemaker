@@ -4,6 +4,8 @@ import json
 import math
 from pathlib import Path
 
+import pytest
+
 from PIL import Image
 
 from tachiemaker.combos import (
@@ -31,7 +33,18 @@ PARTS = REVIEW / "parts.json"
 HOLE_PARTS = REVIEW / "parts_hole.json"
 SUMMARY = REVIEW / "combos_summary.json"
 
+def _needs(*paths: Path):
+    """Skip (not fail) when a generated sample file is absent (git-ignored, made locally)."""
+    missing = [p for p in paths if not p.exists()]
+    return pytest.mark.skipif(
+        bool(missing),
+        reason="必要なファイルがありません（.gitignore で除外された生成物）: "
+        + ", ".join(str(p.relative_to(Path(__file__).resolve().parents[1])) for p in missing),
+    )
 
+
+
+@_needs(PARTS, REVIEW / "combos.json")
 def test_48_distinct_combinations_and_draw_order():
     partset = load_partset(PARTSET)
     counts = {slot: len(partset.slot(slot).options) for slot in SLOT_ORDER}
@@ -63,6 +76,7 @@ def test_48_distinct_combinations_and_draw_order():
     assert (REVIEW / "combos" / "index.md").is_file()
 
 
+@_needs(PARTS, REVIEW / "combos.json")
 def test_144_one_slot_pairs_have_zero_diff_outside():
     manifest = Manifest.model_validate_json(
         (REVIEW / "combos.json").read_text(encoding="utf-8")
@@ -86,6 +100,7 @@ def test_144_one_slot_pairs_have_zero_diff_outside():
     }
 
 
+@_needs(PARTS, REVIEW / "combos.json")
 def test_decisions_persist_and_have_reasons():
     reviews = Reviews.model_validate_json(
         (REVIEW / "review.json").read_text(encoding="utf-8")
@@ -107,6 +122,7 @@ def test_decisions_persist_and_have_reasons():
     assert len(manifest.combos) == 48
 
 
+@_needs(PARTS, REVIEW / "combos.json")
 def test_hole_fix_invalidates_only_that_arm():
     summary = json.loads(SUMMARY.read_text(encoding="utf-8"))
     assert summary["combo_count"] == 48
@@ -134,6 +150,7 @@ def test_hole_fix_invalidates_only_that_arm():
     assert (REVIEW / "fixed" / "fixed__white.png").is_file()
 
 
+@_needs(PARTS, REVIEW / "combos.json")
 def test_combos_state_reuses_same_manifest():
     result = build(SAMPLE, "review", PARTSET, PARTS)
     assert result.reused is True
@@ -147,6 +164,7 @@ def test_combos_state_reuses_same_manifest():
     )
 
 
+@_needs(PARTS, REVIEW / "combos.json")
 def test_12_and_48_combination_products_and_outputs():
     twelve = build(
         SAMPLE, "review12", SAMPLE / "partset12.json", PARTS
@@ -174,6 +192,7 @@ def test_12_and_48_combination_products_and_outputs():
     assert forty_eight.verification.total_pairs == 144
 
 
+@_needs(PARTS, REVIEW / "combos.json")
 def test_fingerprints_only_change_for_used_materials():
     manifest = Manifest.model_validate_json(
         (REVIEW / "combos.json").read_text(encoding="utf-8")

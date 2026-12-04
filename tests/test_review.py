@@ -24,6 +24,16 @@ SLEEVE_PROJECT = ROOT / "examples" / "original"
 SLEEVE_CONFIG = SLEEVE_PROJECT / "review_sleeve" / "review.json"
 SLEEVE_MANIFEST = SLEEVE_PROJECT / "runs" / "demo" / "review" / "parts.json"
 
+def _needs(*paths: Path):
+    """Skip (not fail) when a generated sample file is absent (git-ignored, made locally)."""
+    missing = [p for p in paths if not p.exists()]
+    return pytest.mark.skipif(
+        bool(missing),
+        reason="必要なファイルがありません（.gitignore で除外された生成物）: "
+        + ", ".join(str(p.relative_to(Path(__file__).resolve().parents[1])) for p in missing),
+    )
+
+
 
 def _manifest(path: Path) -> PartsManifest:
     return PartsManifest.model_validate_json(path.read_text(encoding="utf-8"))
@@ -65,6 +75,7 @@ def _replay_extracted(project: Path, manifest_path: Path, key: str):
     return out, record
 
 
+@_needs(SAMPLE / "runs" / "review" / "review" / "parts.json")
 def test_extracted_arm_replays_saved_mask_and_offset():
     replay, record = _replay_extracted(SAMPLE, Path(SAMPLE / "runs" / "review" / "review" / "parts.json"), "right_arm:up")
     asset = np.asarray(
@@ -79,6 +90,7 @@ def test_extracted_arm_replays_saved_mask_and_offset():
     assert record.mask_sha256
 
 
+@_needs(SAMPLE / "runs" / "review" / "review" / "parts.json")
 def test_face_expression_replays_saved_mask_and_points():
     manifest_path = SAMPLE / "runs" / "review" / "review" / "parts.json"
     manifest = _manifest(manifest_path)
@@ -115,6 +127,7 @@ def test_face_expression_replays_saved_mask_and_points():
     assert inv
 
 
+@_needs(SAMPLE / "runs" / "review" / "review" / "parts.json")
 def test_face_shared_and_body_pin_previews():
     partset = load_partset(SAMPLE / "partset.json")
     manifest_path = SAMPLE / "runs" / "review" / "review" / "parts.json"
@@ -139,6 +152,7 @@ def test_face_shared_and_body_pin_previews():
     assert assets.options[("ornament", "pin")].getchannel("A").getbbox() is not None
 
 
+@_needs(SLEEVE_MANIFEST)
 def test_sleeve_correction_replays_and_keeps_inspection():
     manifest = _manifest(SLEEVE_MANIFEST)
     run_dir = _run_dir(SLEEVE_MANIFEST)

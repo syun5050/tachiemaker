@@ -20,6 +20,16 @@ SAMPLE = ROOT / "examples" / "review"
 OK = ROOT / "examples" / "review_export"
 SET = OK / "sets" / "verify-48"
 
+def _needs(*paths: Path):
+    """Skip (not fail) when a generated sample file is absent (git-ignored, made locally)."""
+    missing = [p for p in paths if not p.exists()]
+    return pytest.mark.skipif(
+        bool(missing),
+        reason="必要なファイルがありません（.gitignore で除外された生成物）: "
+        + ", ".join(str(p.relative_to(Path(__file__).resolve().parents[1])) for p in missing),
+    )
+
+
 
 def _tree_hash(root: Path) -> dict[str, str]:
     return {
@@ -28,6 +38,7 @@ def _tree_hash(root: Path) -> dict[str, str]:
     }
 
 
+@_needs(SAMPLE / "runs" / "review" / "review" / "parts.json")
 def test_current_24_needs_review_blocks_export():
     set_dir = SAMPLE / "sets" / "should-fail"
     with pytest.raises(ExportError, match="24"):
@@ -40,6 +51,7 @@ def test_current_24_needs_review_blocks_export():
     assert not any(SAMPLE.joinpath("sets").glob(".should-fail.*")) if (SAMPLE / "sets").exists() else True
 
 
+@_needs(SET / "set.json")
 def test_exported_set_reads_back_48_states_from_mapping():
     record = json.loads((SET / "set.json").read_text(encoding="utf-8"))
     partset = load_partset(OK / "partset.json")
@@ -77,6 +89,7 @@ def test_exported_set_reads_back_48_states_from_mapping():
     assert record["max_rgb_diff"] == {"white": 0, "black": 0}
 
 
+@_needs(OK / "runs" / "review" / "review" / "combos.json", SET / "set.json")
 def test_failures_keep_previous_completed_set(tmp_path):
     base = tmp_path / "base"
     shutil.copytree(OK, base)
@@ -143,6 +156,7 @@ def test_failures_keep_previous_completed_set(tmp_path):
     assert _tree_hash(interrupted / "sets" / "verify-48") == old_hash
 
 
+@_needs(OK / "runs" / "review" / "review" / "combos.json", SET / "set.json")
 def test_actual_material_and_draw_order_fingerprints_block_export(tmp_path):
     base = tmp_path / "base"
     shutil.copytree(OK, base)
@@ -189,6 +203,7 @@ def test_actual_material_and_draw_order_fingerprints_block_export(tmp_path):
     assert not (order / "sets" / "draw-order").exists()
 
 
+@_needs(OK / "runs" / "review" / "review" / "combos.json", SET / "set.json")
 def test_reuse_rejects_corrupt_sets_and_keeps_them(tmp_path):
     normal = export_set(
         OK, "review", OK / "partset.json",
@@ -248,6 +263,7 @@ def test_reuse_rejects_corrupt_sets_and_keeps_them(tmp_path):
     assert _tree_hash(broken) == before
 
 
+@_needs(OK / "runs" / "review" / "review" / "combos.json", SET / "set.json")
 def test_reuse_rejects_bad_csv_png_ref_and_duplicate_row(tmp_path):
     normal = export_set(
         OK, "review", OK / "partset.json",
