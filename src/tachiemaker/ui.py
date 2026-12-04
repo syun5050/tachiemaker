@@ -26,6 +26,7 @@ from .compose import OverlapError
 from .parts import PartsError
 from .project import PROJECT_FILE
 from .sets import ExportError
+from .mingparts import default_prompt as default_ming_prompt
 from .workspace import BACKGROUNDS, Workspace, mask_from_editor, on_background
 
 _EXPECTED = (BackendError, OverlapError, PartsError, ExportError, ValueError, KeyError, OSError)
@@ -157,6 +158,14 @@ def build_app(ws: Workspace) -> gr.Blocks:
                                         type="filepath", height=160)
                     bg1 = gr.Radio(list(BACKGROUNDS), value="白", label="プレビューの背景")
                     btn_cut = gr.Button("✂ 背景を透過する", variant="primary", size="lg")
+                    btn_split = gr.Button("🧩 パーツに分ける", size="lg")
+                    with gr.Accordion("⚙ パーツ分けの設定（Ming-Image 0.2 Design-Layer・ComfyUI）", open=False):
+                        gr.Markdown("透過済みの基準絵を 11 レイヤーに分けます（背景は使いません）。"
+                                    "ComfyUI に Ming のモデルが無いときは、今までどおりの動きのままです。",
+                                    elem_classes="tm-hint")
+                        ming_prompt = gr.Textbox(value=default_ming_prompt(), label="Ming への指示文（レイヤーの説明）",
+                                                 lines=6)
+                        ming_seed = gr.Number(value=42, precision=0, minimum=0, label="シード（乱数）")
                     with gr.Accordion("⚙ 詳細設定（描き直しエンジン・画風 LoRA）", open=False):
                         backend_kind = gr.Radio(["mock", "comfyui"], value=ws.project.backend.kind,
                                                 label="描き直しエンジン（mock = GPUなしの試し用）")
@@ -218,7 +227,9 @@ def build_app(ws: Workspace) -> gr.Blocks:
             with _two_columns():
                 with gr.Column(scale=3, elem_classes="tm-right"):
                     gr.Markdown("**① 部位を選ぶ → ② 赤い筆で描き直す範囲を塗る → ③ 指示文を書いて描き直す**　"
-                                "腕を上げるときは、元の腕と新しい腕の位置を両方塗ります。", elem_classes="tm-hint")
+                                "腕を上げるときは、元の腕と新しい腕の位置を両方塗ります。"
+                                "「パーツに分ける」をした後は、目・眉・口は塗らなくても Ming の形で描き直します"
+                                "（腕は Ming の形を少し広げ、塗った範囲も足します）。", elem_classes="tm-hint")
                     editor = gr.ImageEditor(
                         label="描き直す範囲（赤で塗る）", type="pil", image_mode="RGBA", canvas_size=size,
                         brush=gr.Brush(colors=[("#ff0000", 0.6)], color_mode="fixed", default_size=24),
@@ -272,11 +283,17 @@ def build_app(ws: Workspace) -> gr.Blocks:
                         raise ValueError("部位を選んでください")
                     if not (text or "").strip():
                         raise ValueError("指示文を書いてください")
-                    mask = mask_from_editor(ed, size=size)
+                    try:
+                        mask = mask_from_editor(ed, size=size)
+                    except ValueError:
+                        if not ws.ming_handles(slot_id):
+                            raise
+                        mask = None  # 目・眉・口・腕: the Ming shape is the mask
                     res = ws.redraw(slot_id, mask, text.strip(), seed=int(sd or 0), n=int(n or 1))
                     shown = [on_background(p, "白") for p in res.previews]
+                    note = f"（{ws.last_mask_note}）" if ws.last_mask_note else ""
                     return (shown, res.job_id, 0, "選んだ候補: 1 枚目",
-                            f"候補を {len(res.previews)} 枚作りました")
+                            f"候補を {len(res.previews)} 枚作りました{note}")
                 except _EXPECTED as e:
                     return gr.update(), gr.update(), gr.update(), gr.update(), _msg(e)
 
@@ -298,7 +315,15 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return gr.update(), gr.update(), _msg(e)
 
+            def do_split(text, sd):
+                try:
+                    sheet, msg = ws.split_parts(text, int(sd or 0))
+                    return sheet, gr.update(choices=slot_choices()), msg
+                except _EXPECTED as e:  # no Ming: nothing changed, the old way still works
+                    return gr.update(), gr.update(), _msg(e) + "（今までどおりの動きのままです）"
+
             slot_added = btn_slot.click(do_add_slot, [new_slot_id, new_slot_label], [slot_dd, status])
+            split_done = btn_split.click(do_split, [ming_prompt, ming_seed], [base_img, slot_dd, status])
             btn_load.click(do_load_base, None, [editor, status])
             btn_run.click(do_run, [slot_dd, editor, prompt, seed, count],
                           [gallery, job_state, pick_state, picked, status])
@@ -368,6 +393,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 do_preview, preview_inputs, [combo_img, status])
             adopted.then(do_layout, combo_dds, combo_dds)
             slot_added.then(do_layout, combo_dds, combo_dds)
+            split_done.then(do_layout, combo_dds, combo_dds)
             btn_check.click(do_check, None, [check_table, status])
 
         # ------------------------------------------------------------ 書き出し

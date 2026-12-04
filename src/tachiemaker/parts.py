@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from . import compose
+from . import compose, mingparts
 from .backends.base import (
     BackendError, EditBackend, EditRequest, check_edit_request, check_lora,
 )
@@ -149,6 +149,8 @@ def run_edit(
     n: int = 1,
     denoise: float = 1.0,
     estimator: Any = None,
+    feather_px: float | None = None,
+    mask_source: str = "painted",
 ) -> JobResult:
     """Redraw, then keep only the inside of the mask (outside = base, byte for byte).
 
@@ -181,24 +183,75 @@ def run_edit(
         if c.size != mask_l.size:
             raise BackendError(f"候補の寸法 {c.size} が基準絵と違います")
     cands = [_with_alpha(c, base, estimator) for c in raw]
-    job_id = _job_id(slot_id, seed)
+    info = backend.info()
+    return _store_job(folder, project, base, slot_id, mask_l, cands, {
+        "prompt": prompt, "negative": negative,
+        "lora": lora, "strength": strength, "seed": seed, "n": n, "denoise": denoise,
+        "seeds": [seed + i for i in range(len(cands))],
+        "backend": info.kind, "model": info.model, "workflow": info.workflow,
+        "backend_extra": dict(info.extra),
+    }, feather_px, mask_source)
+
+
+def _store_job(
+    folder: Path, project: Project, base: np.ndarray, slot_id: str, mask_l: Image.Image,
+    cands: list[Image.Image], record: dict[str, Any], feather_px: float | None, mask_source: str,
+) -> JobResult:
+    """Write jobs/<job_id>/ (mask, candidates, job.json) and make the previews."""
+    feather = project.feather_px if feather_px is None else feather_px
+    job_id = _job_id(slot_id, int(record.get("seed") or 0))
     jdir = folder / "jobs" / job_id
     _save_png(mask_l, jdir / "mask.png")
     for i, c in enumerate(cands):
         _save_png(c, jdir / f"cand-{i}.png")
-    info = backend.info()
     _save_json(jdir / "job.json", {
-        "job_id": job_id, "slot": slot_id, "prompt": prompt, "negative": negative,
-        "lora": lora, "strength": strength, "seed": seed, "n": n, "denoise": denoise,
-        "seeds": [seed + i for i in range(len(cands))],
-        "backend": info.kind, "model": info.model, "workflow": info.workflow,
-        "backend_extra": dict(info.extra), "feather_px": project.feather_px,
+        "job_id": job_id, "slot": slot_id, **record,
+        "feather_px": feather, "mask_source": mask_source,
     })
     previews = [
-        compose.to_image(compose.build_variant(base, compose.to_rgba(c), np.asarray(mask_l), project.feather_px))
+        compose.to_image(compose.build_variant(base, compose.to_rgba(c), np.asarray(mask_l), feather))
         for c in cands
     ]
     return JobResult(job_id, cands, previews)
+
+
+def import_candidate(
+    folder: str | Path,
+    project: Project,
+    slot_id: str,
+    image: Image.Image,
+    mask: Image.Image,
+    *,
+    note: str = "",
+    source: dict[str, Any] | None = None,
+    feather_px: float | None = None,
+    mask_source: str = "painted",
+) -> JobResult:
+    """R3.4: a same-size picture redrawn elsewhere becomes a candidate; only the mask inside is used."""
+    folder = Path(folder)
+    project.slot(slot_id)
+    base = load_base(folder)
+    mask_l = mask.convert("L")
+    size = (base.shape[1], base.shape[0])
+    if image.size != size or mask_l.size != size:
+        raise PartsError(f"取り込む画像とマスクは基準絵と同じ {size[0]}x{size[1]} にしてください")
+    if mask_l.getbbox() is None:
+        raise PartsError("マスクが空です")
+    src = dict(source or {})
+    record = {
+        "prompt": note, "negative": "", "lora": src.get("lora"), "strength": src.get("strength", 0.0),
+        "seed": int(src.get("seed") or 0), "n": 1, "denoise": src.get("denoise", 1.0),
+        "seeds": [int(src.get("seed") or 0)],
+        "backend": "external", "model": src.get("model", ""), "workflow": src.get("workflow", ""),
+        "backend_extra": {k: str(v) for k, v in src.items()
+                          if k not in ("lora", "strength", "seed", "denoise", "model", "workflow")},
+    }
+    rgba = image.convert("RGBA")
+    if image.mode != "RGBA":
+        arr = np.asarray(rgba, dtype=np.uint8).copy()
+        arr[:, :, 3] = base[:, :, 3]  # no alpha given: keep the base silhouette
+        rgba = Image.fromarray(arr, "RGBA")
+    return _store_job(folder, project, base, slot_id, mask_l, [rgba], record, feather_px, mask_source)
 
 
 def _with_alpha(cand: Image.Image, base: np.ndarray, estimator: Any) -> Image.Image:
@@ -256,7 +309,9 @@ def adopt(
     base = load_base(folder)
     mask = Image.open(jdir / "mask.png").convert("L")
     cand = Image.open(cand_path).convert("RGBA")
-    full = compose.build_variant(base, compose.to_rgba(cand), np.asarray(mask), project.feather_px)
+    # A Ming mask already holds the final weights (feather 0 in the job); others use the project value.
+    feather = job.get("feather_px", 0) if job.get("mask_source") == "ming" else project.feather_px
+    full = compose.build_variant(base, compose.to_rgba(cand), np.asarray(mask), feather)
     vdir = variant_dir(folder, slot_id, variant_id)
     _save_png(mask, vdir / "mask.png")
     _save_png(cand, vdir / "candidate.png")
@@ -265,6 +320,8 @@ def adopt(
         "prompt", "negative", "lora", "strength", "seed", "backend", "model", "workflow",
         "denoise", "feather_px")}
     seeds = job.get("seeds") or []
+    meta["feather_px"] = feather
+    meta["mask_source"] = job.get("mask_source", "painted")
     meta.update({"job_id": job_id, "index": index, "variant": variant_id, "slot": slot_id,
                  "candidate_seed": seeds[index] if index < len(seeds) else job["seed"] + index})
     _save_json(vdir / "meta.json", meta)
@@ -290,9 +347,16 @@ def slot_masks(folder: str | Path, project: Project, slot_id: str) -> list[np.nd
 
 
 def slot_ranges(folder: str | Path, project: Project) -> dict[str, np.ndarray]:
+    """``R_s`` per slot. With a current Ming split, the Ming shape of 目・眉・口・腕
+    is part of the range even before any variant exists."""
     base = load_base(folder)
     shape = base.shape[:2]
-    return {s.id: compose.slot_range(slot_masks(folder, project, s.id), shape) for s in project.slots}
+    extra = mingparts.range_masks(folder, [s.id for s in project.slots], project.feather_px)
+    return {
+        s.id: compose.slot_range(slot_masks(folder, project, s.id) + ([extra[s.id]] if s.id in extra else []),
+                                 shape)
+        for s in project.slots
+    }
 
 
 def rebuild_layers(folder: str | Path, project: Project) -> dict[str, np.ndarray]:

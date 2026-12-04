@@ -116,6 +116,24 @@
         "input_name": "batch_size"
       }
     },
+    "ming_layer_api.json": {
+      "prompt": {
+        "node_id": "57",
+        "input_name": "prompt"
+      },
+      "image": {
+        "node_id": "49",
+        "input_name": "image"
+      },
+      "seed": {
+        "node_id": "26",
+        "input_name": "noise_seed"
+      },
+      "output": {
+        "node_id": "16",
+        "note": "11 layers (ImageFromBatch 1..11; frame 0 is Ming's composite)"
+      }
+    },
     "sdxl_base_api.json": {
       "prompt": {
         "node_id": "3",

@@ -310,14 +310,15 @@ class ComfyUIBackend:
         sub = info.get("subfolder") or ""
         return f"{sub}/{info['name']}" if sub else info["name"]
 
-    def run(self, graph: dict[str, Any], output_node: str) -> list[Image.Image]:
+    def run(self, graph: dict[str, Any], output_node: str, timeout_s: float | None = None) -> list[Image.Image]:
         res = self._json("POST", "/prompt", {"prompt": graph, "client_id": self.client_id})
         if res.get("node_errors"):
             raise BackendError(f"ComfyUI がワークフローを受け付けません: {_comfy_error(json.dumps(res))}")
         pid = res.get("prompt_id")
         if not pid:
             raise BackendError(f"ComfyUI が prompt_id を返しませんでした: {res}")
-        deadline = time.monotonic() + self.timeout_s
+        timeout_s = self.timeout_s if timeout_s is None else timeout_s
+        deadline = time.monotonic() + timeout_s
         while True:
             hist = self._json("GET", f"/history/{urllib.parse.quote(pid)}").get(pid)
             if hist:
@@ -331,7 +332,7 @@ class ComfyUIBackend:
                 if status.get("completed"):
                     raise BackendError(f"ComfyUI の出力ノード {output_node} に画像がありません")
             if time.monotonic() > deadline:
-                raise BackendError(f"ComfyUI が {self.timeout_s:.0f} 秒以内に終わりませんでした")
+                raise BackendError(f"ComfyUI が {timeout_s:.0f} 秒以内に終わりませんでした")
             time.sleep(self.poll_s)
         images = []
         for info in hist["outputs"][output_node].get("images", []):

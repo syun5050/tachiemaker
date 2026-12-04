@@ -376,14 +376,44 @@ class SlotSpec:
 
 
 @dataclass
+class StackItem:
+    """One top-level entry of a parts PSD: a fixed pixel layer or a slot's group."""
+
+    kind: str  # "pixel" or "slot"
+    label: str  # pixel: layer name; slot: the slot ID
+    image: Image.Image | None = None  # pixel only
+
+
+@dataclass
 class ExportSpec:
     canvas: tuple[int, int]
     base: Image.Image  # base picture with all slot ranges cut out
     slots: list[SlotSpec]  # top to bottom, as the PSD lists them
+    # None: "土台 + groups" (the usual PSD). Otherwise BOTTOM to top: part layers
+    # (which together are exactly ``base``) with each slot's group placed among them.
+    stack: list[StackItem] | None = None
+
+    def top_level(self) -> list[tuple[str, str]]:
+        """``(kind, name)`` of every top-level PSD entry, bottom to top."""
+        if self.stack is None:
+            return [("pixel", BASE_LAYER_LABEL)] + [("group", s.label) for s in reversed(self.slots)]
+        by_id = {s.id: s for s in self.slots}
+        return [("pixel", it.label) if it.kind == "pixel" else ("group", by_id[it.label].label)
+                for it in self.stack]
 
     def check(self) -> None:
         problems: list[str] = []
-        labels = [BASE_LAYER_LABEL] + [s.label for s in self.slots]
+        if self.stack is not None:
+            ids = [it.label for it in self.stack if it.kind == "slot"]
+            if sorted(ids) != sorted(s.id for s in self.slots) or len(ids) != len(set(ids)):
+                problems.append("パーツの並びにスロットが過不足なく入っていません")
+            for it in self.stack:
+                if it.kind == "pixel" and (it.image is None or it.image.size != self.canvas
+                                           or it.image.mode != "RGBA"):
+                    problems.append(f"パーツ {it.label} が全キャンバスの RGBA ではありません")
+        labels = [name for _, name in self.top_level()] if not problems else []
+        if self.stack is None:
+            labels = [BASE_LAYER_LABEL] + [s.label for s in self.slots]
         dup = sorted({x for x in labels if labels.count(x) > 1})
         if dup:
             problems.append(f"表示名が重複しています: {dup}")
@@ -435,12 +465,23 @@ def build_spec_psd(spec: ExportSpec) -> PSDImage:
     psd = PSDImage.new("RGBA", spec.canvas, color=(0, 0, 0, 0), depth=8)
     psd._background_color = None
     psd._merged_alpha = True
-    _any_pixel_layer(spec.base, psd, BASE_LAYER_LABEL, True)  # bottom
-    for slot in reversed(spec.slots):  # first slot ends up on top
+    def add_group(slot: SlotSpec) -> None:
         group = Group.new(psd, name="group", open_folder=True)
         _set_name(group, slot.label)
         for v in reversed(slot.variants):  # first variant listed on top
             _any_pixel_layer(v.image, group, v.label, v.id == slot.default)
+
+    if spec.stack is not None:
+        by_id = {s.id: s for s in spec.slots}
+        for it in spec.stack:  # bottom to top; each append goes on top
+            if it.kind == "pixel":
+                _any_pixel_layer(it.image, psd, it.label, True)
+            else:
+                add_group(by_id[it.label])
+        return psd
+    _any_pixel_layer(spec.base, psd, BASE_LAYER_LABEL, True)  # bottom
+    for slot in reversed(spec.slots):  # first slot ends up on top
+        add_group(slot)
     return psd
 
 
@@ -480,9 +521,14 @@ def render_spec_state(psd: PSDImage, spec: ExportSpec, selection: Mapping[str, s
 
 def reference_state(spec: ExportSpec, selection: Mapping[str, str]) -> Image.Image:
     """The expected picture: base plus the chosen layer of every slot, "over" blending."""
-    images = [spec.base]
-    for slot in reversed(spec.slots):  # bottom to top
-        images.append(next(v.image for v in slot.variants if v.id == selection[slot.id]))
+    def chosen(slot: SlotSpec) -> Image.Image:
+        return next(v.image for v in slot.variants if v.id == selection[slot.id])
+
+    if spec.stack is not None:
+        by_id = {s.id: s for s in spec.slots}
+        images = [it.image if it.kind == "pixel" else chosen(by_id[it.label]) for it in spec.stack]
+    else:
+        images = [spec.base] + [chosen(slot) for slot in reversed(spec.slots)]  # bottom to top
     color, alpha = _compose_float(images, spec.canvas)
     straight = np.divide(color, alpha, out=np.zeros_like(color), where=alpha > 0)
     rgba = np.concatenate([straight, alpha], axis=2)
@@ -510,19 +556,24 @@ def inspect_spec_psd(path: str | Path, spec: ExportSpec) -> ReadbackResult:
     ok = psd.color_mode == 3 and psd.depth == 8 and psd.size == size and layer_count < 0
     checks.append(Check("形式", ok, f"RGB 8bit {psd.size} 統合画像の透過={'あり' if layer_count < 0 else 'なし'}"))
 
-    expected = [(s.label, [v.label for v in s.variants]) for s in spec.slots]
+    by_label = {s.label: s for s in spec.slots}
+    expected = [(name, [v.label for v in by_label[name].variants]) for kind, name in reversed(spec.top_level())
+                if kind == "group"]
     actual = [(l.name, [c.name for c in reversed(list(l))])
               for l in reversed(list(psd)) if l.is_group()]
-    top_names = [l.name for l in psd]
-    base_ok = top_names[:1] == [BASE_LAYER_LABEL]
+    top_actual = [("group" if l.is_group() else "pixel", l.name) for l in psd]  # bottom to top
+    base_ok = top_actual == spec.top_level()
     nested = [c.name for g in psd if g.is_group() for c in g if c.is_group()]
     plain = all(
         l.blend_mode in (BlendMode.NORMAL, BlendMode.PASS_THROUGH) and l.opacity == 255
         and not l.clipping and not l.has_mask()
         for l in psd.descendants()
     )
-    checks.append(Check("階層", actual == expected and base_ok and not nested and plain,
-                        f"土台 + {[a for a, _ in actual]}"))
+    if spec.stack is None:
+        layout = f"土台 + {[a for a, _ in actual]}"
+    else:
+        layout = "上から " + " > ".join(f"{n}/" if k == "group" else n for k, n in reversed(top_actual))
+    checks.append(Check("階層", actual == expected and base_ok and not nested and plain, layout))
 
     problems = []
     groups = {l.name: l for l in psd if l.is_group()}
@@ -535,9 +586,11 @@ def inspect_spec_psd(path: str | Path, spec: ExportSpec) -> ReadbackResult:
         want = [next(v.label for v in s.variants if v.id == s.default)]
         if shown != want or not g.visible:
             problems.append(f"{s.label}: 表示 {shown}、期待 {want}")
-    base_layer = next((l for l in psd if l.name == BASE_LAYER_LABEL), None)
-    if base_layer is None or not base_layer.visible:
-        problems.append("土台が表示されていない")
+    fixed = [name for kind, name in spec.top_level() if kind == "pixel"]
+    for name in fixed:
+        layer = next((l for l in psd if l.name == name and not l.is_group()), None)
+        if layer is None or not layer.visible:
+            problems.append(f"{name} が表示されていない")
     checks.append(Check("初期表示と 1 グループ 1 枚", not problems, "; ".join(problems) or "各グループ既定の 1 枚だけ表示"))
 
     problems = []

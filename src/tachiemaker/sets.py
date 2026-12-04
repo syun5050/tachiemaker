@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -561,7 +562,48 @@ def build_export_spec(folder: str | Path, project) -> "ExportSpec":
             for v in s.variants
         ]
         slots.append(SlotSpec(s.id, s.label, variants, "default"))
-    return ExportSpec((base.shape[1], base.shape[0]), hollow, slots)
+    stack = ming_stack(folder, project, np.asarray(hollow))
+    return ExportSpec((base.shape[1], base.shape[0]), hollow, slots, stack)
+
+
+def ming_stack(folder: Path, project, hollow: np.ndarray):
+    """With a current Ming split: part layers (back hair at the bottom, front hair on
+    top), each slot's group just above its part. None without a split (usual PSD)."""
+    from . import compose as cp
+    from . import mingparts as mp
+    from .export import StackItem
+
+    run = mp.load_current(folder)
+    if run is None:
+        return None
+    slot_labels = {s.label for s in project.slots}
+    placed: dict[str, list[str]] = {}
+    for s in project.slots:
+        part = mp.SLOT_PART.get(s.id)
+        placed.setdefault(part if part in mp.PART_INDEX else "", []).append(s.id)
+    stack: list[StackItem] = []
+    for part_id, label, img in mp.part_layers(run, hollow):  # bottom to top
+        if part_id == "front-hair":  # slots with no part (小物 …) go just under the front hair
+            stack.extend(StackItem("slot", sid) for sid in reversed(placed.pop("", [])))
+        empty = not (img[:, :, 3] > 0).any()
+        if label in slot_labels:  # e.g. part 目 and folder 目
+            if empty:
+                label = ""
+            else:
+                label = f"{label}（固定）"
+        if label:
+            stack.append(StackItem("pixel", label, cp.to_image(img)))
+        # first slot in project order ends up on top
+        stack.extend(StackItem("slot", sid) for sid in reversed(placed.get(part_id, [])))
+    stack.extend(StackItem("slot", sid) for sid in reversed(placed.get("", [])))
+    return stack
+
+
+def _ming_run_id(folder: Path) -> str:
+    from . import mingparts as mp
+
+    run = mp.load_current(folder)
+    return run.run_id if run else ""
 
 
 def _variant_meta(folder: Path, slot_id: str, variant_id: str) -> dict[str, Any]:
@@ -587,9 +629,24 @@ def build_manifest(folder: Path, project, spec, set_id: str, psd_hash: str, read
                 "layer_sha256": sha256_file(folder / "slots" / s.id / v.id / "layer.png"),
             })
         slots.append({"id": s.id, "label": s.label, "group_name": s.label, "variants": variants})
+    extra: dict[str, Any] = {}
+    if spec.stack is not None:
+        from . import mingparts as mp
+
+        run = mp.load_current(folder)
+        extra = {
+            "layout": "ming-parts",
+            "layers_bottom_to_top": [
+                {"kind": "group", "slot": it.label, "name": project.slot(it.label).label} if it.kind == "slot"
+                else {"kind": "pixel", "name": it.label} for it in spec.stack],
+            "ming": {k: run.meta.get(k) for k in (
+                "run_id", "workflow", "workflow_sha256", "models", "seed", "seconds", "ming_size",
+                "mouth_almost_empty", "alignment_iou")} if run else None,
+        }
     return {
         "schema": 2, "set_id": set_id, "project": project.name,
-        "canvas": list(spec.canvas), "base_layer": BASE_LAYER_LABEL,
+        "canvas": list(spec.canvas), "base_layer": None if spec.stack is not None else BASE_LAYER_LABEL,
+        **extra,
         "style": {"lora": project.style.lora, "strength": project.style.strength},
         "slots": slots, "combo_count": readback.states,
         "psd": PSD_NAME, "psd_sha256": psd_hash,
@@ -624,6 +681,12 @@ def export_project(folder: str | Path, project, out_dir: str | Path | None = Non
             [(s.id, s.label, [(v.id, v.label, sha256_file(folder / "slots" / s.id / v.id / "layer.png"))
                               for v in s.variants]) for s in project.slots],
             project.style.model_dump(mode="json"),
+            # parts PSD: the split and the layer order change the file (old IDs stay as they were)
+            *([("ming-parts", _ming_run_id(folder), [
+                (it.kind, it.label,
+                 hashlib.sha256(it.image.tobytes()).hexdigest() if it.image is not None else "")
+                for it in spec.stack])]
+              if spec.stack is not None else []),
         )
         set_id = f"set-{fp[:12]}"
         exports = Path(out_dir) if out_dir else folder / "exports"

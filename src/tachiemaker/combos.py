@@ -501,8 +501,13 @@ def check_project(folder, project) -> ProjectCheck:
     if problems:
         return ProjectCheck(items, 0, [])
 
+    from . import mingparts as mp
+
+    ming = mp.load_current(folder)
+    extra = mp.range_masks(folder, [s.id for s in project.slots], project.feather_px) if ming else {}
     ranges = {
-        s.id: cp.slot_range([m for (sid, _), m in masks.items() if sid == s.id], (h, w))
+        s.id: cp.slot_range([m for (sid, _), m in masks.items() if sid == s.id]
+                            + ([extra[s.id]] if s.id in extra else []), (h, w))
         for s in project.slots
     }
     overlaps = cp.find_overlaps(ranges)
@@ -544,4 +549,20 @@ def check_project(folder, project) -> ProjectCheck:
     items.append(CheckItem(f"全 {n} 組の合成", not fails,
                            ("基準絵の範囲外が変わる組: " + ", ".join(fails[:8])) if fails
                            else "どの組でも範囲外は基準絵と一致"))
+    if ming is not None:
+        pieces = mp.part_layers(ming, hollow)
+        stacked = np.zeros_like(hollow)
+        claimed = np.zeros((h, w), dtype=np.int32)
+        for _, _, img in pieces:
+            on = img[:, :, 3] > 0
+            claimed += on
+            stacked[on] = img[on]
+        seen = hollow[:, :, 3] > 0  # fully transparent pixels carry no colour
+        exact = (np.array_equal(stacked[seen], hollow[seen])
+                 and np.array_equal(stacked[:, :, 3], hollow[:, :, 3])
+                 and int(claimed.max(initial=0)) <= 1)
+        mouth = "（口はほぼ空なので塗ったマスク）" if ming.meta.get("mouth_almost_empty") else ""
+        items.append(CheckItem("パーツ分け（Ming）", exact,
+                               f"{len(pieces)} 枚に分けて重ねると土台と一致{mouth}" if exact
+                               else "パーツを重ねても土台と一致しません"))
     return ProjectCheck(items, n, overlaps)

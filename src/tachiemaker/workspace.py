@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from . import combos, compose, parts, sets
+from . import combos, compose, mingparts, parts, sets
 from .backends import BackendError, EditBackend, MockBackend, make_backend
 from .backends.base import check_lora
 from .project import (
@@ -93,6 +93,7 @@ class Workspace:
         self.project = project
         self.backend: EditBackend = backend or make_backend(project, self.folder)
         self.estimator: Any = None  # optional AlphaEstimator (matte.OnnxAlphaEstimator)
+        self.last_mask_note = ""  # which mask the last redraw used (Ming or painted)
 
     # -- open / create -------------------------------------------------------------
     @classmethod
@@ -177,9 +178,84 @@ class Workspace:
         self.project.add_slot(slot_id, label)
         self.save()
 
-    def redraw(self, slot_id: str, mask: Image.Image, prompt: str, **kw: Any) -> parts.JobResult:
+    def redraw(self, slot_id: str, mask: Image.Image | None, prompt: str, **kw: Any) -> parts.JobResult:
+        """Redraw one slot. With a Ming split, 目・眉・口・腕 take their mask from Ming
+        (``mask`` may then be None); otherwise the painted mask, as before."""
         kw.setdefault("estimator", self.estimator)
-        return parts.run_edit(self.folder, self.project, self.backend, slot_id, mask, prompt, **kw)
+        rm = self.redraw_mask(slot_id, mask)
+        kw.setdefault("feather_px", 0 if rm.source == "ming" else None)
+        res = parts.run_edit(self.folder, self.project, self.backend, slot_id,
+                             Image.fromarray(rm.mask, "L"), prompt, mask_source=rm.source, **kw)
+        self.last_mask_note = rm.note
+        return res
+
+    def redraw_mask(self, slot_id: str, mask: Image.Image | None) -> mingparts.RedrawMask:
+        painted = None if mask is None else np.asarray(mask.convert("L"), dtype=np.uint8)
+        return mingparts.redraw_mask(self.ming(), slot_id, painted, self.project.feather_px)
+
+    def import_candidate(self, slot_id: str, image: Image.Image, mask: Image.Image | None,
+                         note: str = "", source: dict[str, Any] | None = None) -> parts.JobResult:
+        """R3.4: a picture redrawn elsewhere, used only inside the (Ming or painted) mask."""
+        rm = self.redraw_mask(slot_id, mask)
+        res = parts.import_candidate(
+            self.folder, self.project, slot_id, image, Image.fromarray(rm.mask, "L"), note=note,
+            source=source, feather_px=0 if rm.source == "ming" else None, mask_source=rm.source)
+        self.last_mask_note = rm.note
+        return res
+
+    # -- Ming parts ------------------------------------------------------------
+    def ming(self) -> mingparts.MingRun | None:
+        """The current Ming split, or None (no split / the base changed)."""
+        return mingparts.load_current(self.folder)
+
+    def ming_handles(self, slot_id: str) -> bool:
+        return mingparts.handles(self.ming(), slot_id)
+
+    def split_parts(self, prompt: str | None = None, seed: int = 42) -> tuple[Image.Image, str]:
+        """「パーツに分ける」: 11 Ming layers from the transparent base, stored in ming/.
+
+        Needs the ComfyUI engine with the Ming nodes and models. Otherwise nothing
+        changes and the message says why (everything works the old way).
+        Adds the slots 目・眉・口 when missing.
+        """
+        from .backends.comfyui import ComfyUIBackend
+        from .backends.ming import MingLayerClient
+
+        if not isinstance(self.backend, ComfyUIBackend):
+            raise BackendError("Ming は ComfyUI でだけ使えます（今は mock）。今までどおりマスクを塗って作れます")
+        base = parts.load_base(self.folder)
+        if base[:, :, 3].min() == 255:
+            raise parts.PartsError("先に「背景を透過する」で透過済みの基準絵を作ってください")
+        client = MingLayerClient(self.backend)
+        self.backend.ping()
+        client.preflight()
+        prompt = prompt if prompt and prompt.strip() else mingparts.default_prompt()
+        layers, seconds = client.decompose(compose.to_image(base), prompt, seed)
+        return self.store_split(layers, {
+            "seconds": round(seconds, 1), "prompt": prompt, "seed": int(seed),
+            "workflow": client.path.name, "workflow_sha256": client.workflow_sha256,
+            "models": client.models(), "url": self.backend.url,
+        })
+
+    def store_split(self, layers: list[Image.Image], meta: dict[str, Any]) -> tuple[Image.Image, str]:
+        """Save 11 Ming layers (Ming order) as the current split and add 目・眉・口."""
+        run = mingparts.save_run(self.folder, layers, meta,
+                                 (self.project.canvas.width, self.project.canvas.height))
+        seconds = float(meta.get("seconds") or 0.0)
+        added = []
+        for sid, label in mingparts.NEW_SLOTS:
+            if any(s.id == sid for s in self.project.slots):
+                continue
+            slot = self.project.add_slot(sid, label)
+            slot.variants[0].label = mingparts.NEW_SLOT_DEFAULT_LABEL
+            added.append(label)
+        if added:
+            self.save()
+        mouth = "。口のレイヤーはほぼ空なので、口は今までどおり塗ったマスクを使います" \
+            if run.meta.get("mouth_almost_empty") else ""
+        msg = (f"パーツに分けました（{seconds:.1f} 秒、{mingparts.LAYER_COUNT} レイヤー、背景は使いません）"
+               + (f"。部位を追加: {'・'.join(added)}" if added else "") + mouth)
+        return Image.open(run.sheet_path()).convert("RGB"), msg
 
     def adopt(self, slot_id: str, variant_id: str, label: str, job_id: str, index: int) -> dict[str, Any]:
         meta = parts.adopt(self.folder, self.project, slot_id, variant_id, label, job_id, index)
