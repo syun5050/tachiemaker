@@ -27,7 +27,7 @@ from .parts import PartsError
 from .project import PROJECT_FILE
 from .sets import ExportError
 from .mingparts import default_prompt as default_ming_prompt
-from .workspace import BACKGROUNDS, Workspace, mask_from_editor, on_background
+from .workspace import BACKGROUNDS, NeedsConfirm, Workspace, mask_from_editor, on_background
 
 _EXPECTED = (BackendError, OverlapError, PartsError, ExportError, ValueError, KeyError, OSError)
 _NO_LORA = "（なし）"
@@ -145,8 +145,14 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
     def canvas_note() -> str:
         w, h = ws.canvas_size()
-        return (f"**キャンバス {w} × {h}**　PNG / JPEG を選んでください。"
-                "パーツを作る前なら、違う大きさの絵に合わせてキャンバスを変えます。")
+        now = ""
+        sha = ws.current_base_sha()
+        if sha:
+            made = ws.base_results()
+            now = f"　今の基準絵: `{sha[:8]}`" + (f"（{'・'.join(made)} あり）" if made else "")
+        return (f"**キャンバス {w} × {h}**{now}　PNG / JPEG を選んでください。"
+                "パーツを作る前なら、違う大きさの絵に合わせてキャンバスを変えます。"
+                "パーツ分けや差分がある絵を差し替えるときは、先に確認を出します。")
 
     with gr.Blocks(title="Tachiemaker") as app:
         gr.HTML(HERO)
@@ -160,6 +166,9 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     canvas_md = gr.Markdown(canvas_note(), elem_classes="tm-hint")
                     base_file = gr.File(label="基準絵（PNG / JPEG）", file_types=[".png", ".jpg", ".jpeg"],
                                         type="filepath", height=160)
+                    btn_replace = gr.Button("⚠ 差し替える（前の結果は replaced にしまう）", variant="stop",
+                                            visible=False)
+                    pending = gr.State(None)
                     bg1 = gr.Radio(list(BACKGROUNDS), value="白", label="プレビューの背景")
                     btn_cut = gr.Button("✂ 背景を透過する", variant="primary", size="lg")
                     btn_split = gr.Button("🧩 パーツに分ける", size="lg")
@@ -186,23 +195,46 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 with gr.Column(scale=3, elem_classes="tm-right"):
                     base_img = gr.Image(label="基準絵", interactive=False, type="pil", height=620, format="png")
 
+            def import_message(info) -> str:
+                if info.get("same"):
+                    return "同じ絵なので、そのまま使います（何も変えていません）"
+                msg = f"基準絵を取り込みました（{info['width']}x{info['height']}）"
+                if info.get("moved"):
+                    msg += (f"。前の {'・'.join(info['moved'])} は replaced フォルダにしまいました"
+                            f"（{Path(info['archive']).name}）。差分は空に戻りました")
+                if info.get("canvas_changed"):
+                    old = info["old_canvas"]
+                    msg += f"。キャンバスを {old[0]}x{old[1]} から {info['width']}x{info['height']} に変えました"
+                if info["width"] % 16 or info["height"] % 16:
+                    msg += "。注意: 幅と高さが16の倍数でないので、ComfyUI では描き直せません"
+                return msg + "。次は「✂ 背景を透過する」を押してください"
+
+            def imported(info, bg):
+                msg = import_message(info)
+                gr.Info(msg)
+                return (ws.base_preview(bg), canvas_note(), msg, None, gr.update(visible=False))
+
             def do_import(path, bg):
                 if not path:
-                    return gr.update(), gr.update(), ""
+                    return gr.update(), gr.update(), "", None, gr.update(visible=False)
                 try:
-                    info = ws.import_base(path)
-                    msg = f"基準絵を取り込みました（{info['width']}x{info['height']}）"
-                    if info.get("canvas_changed"):
-                        old = info["old_canvas"]
-                        msg += f"。キャンバスを {old[0]}x{old[1]} から {info['width']}x{info['height']} に変えました"
-                    if info["width"] % 16 or info["height"] % 16:
-                        msg += "。注意: 幅と高さが16の倍数でないので、ComfyUI では描き直せません"
-                    msg += "。次は「✂ 背景を透過する」を押してください"
-                    gr.Info(msg)
-                    return ws.base_preview(bg), canvas_note(), msg
+                    return imported(ws.import_base(path), bg)
+                except NeedsConfirm as e:  # results from the old picture exist: ask first
+                    gr.Warning(str(e))
+                    return (base_or_none(bg), gr.update(), str(e), path,
+                            gr.update(visible=True))
                 except _EXPECTED as e:
                     gr.Warning(_msg(e))
-                    return base_or_none(bg), gr.update(), _msg(e)
+                    return base_or_none(bg), gr.update(), _msg(e), None, gr.update(visible=False)
+
+            def do_replace(path, bg):
+                if not path:
+                    return gr.update(), gr.update(), "先に基準絵を選んでください", None, gr.update(visible=False)
+                try:
+                    return imported(ws.import_base(path, replace=True), bg)
+                except _EXPECTED as e:
+                    gr.Warning(_msg(e))
+                    return base_or_none(bg), gr.update(), _msg(e), None, gr.update(visible=False)
 
             def do_bg(bg):
                 return base_or_none(bg)
@@ -234,7 +266,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return _msg(e)
 
-            base_file.upload(do_import, [base_file, bg1], [base_img, canvas_md, status])
+            base_file.upload(do_import, [base_file, bg1], [base_img, canvas_md, status, pending, btn_replace])
+            btn_replace.click(do_replace, [pending, bg1], [base_img, canvas_md, status, pending, btn_replace])
             bg1.change(do_bg, bg1, base_img)
             btn_cut.click(do_cut, bg1, [base_img, status, bg1])
             btn_backend.click(do_backend, [backend_kind, backend_url], [backend_kind, lora_dd, status])

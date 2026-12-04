@@ -160,8 +160,13 @@ def save_run(
     layers: Sequence[Image.Image],
     meta: Mapping[str, Any],
     canvas: tuple[int, int],
+    sent_base_sha256: str | None = None,
 ) -> MingRun:
     """Store Ming's 11 layers (Ming order) and make them the current split.
+
+    ``sent_base_sha256`` is the base picture that was sent to Ming. When the base
+    changed meanwhile (re-imported during the ~5 minute run), nothing is saved:
+    the layers belong to the old picture.
 
     Written into a temporary folder first and renamed at the end, then
     ``current.json`` is replaced. An older split stays on disk untouched.
@@ -172,6 +177,9 @@ def save_run(
     base_path = base_rgba_path(folder)
     if not base_path.is_file():
         raise MingError("基準絵がありません")
+    if sent_base_sha256 is not None and _sha256_file(base_path) != sent_base_sha256:
+        raise MingError("パーツ分けの間に基準絵が差し替えられたので、結果は保存しませんでした。"
+                        "もう一度「パーツに分ける」を押してください")
     w, h = canvas
     root = folder / MING_DIR
     root.mkdir(parents=True, exist_ok=True)
@@ -191,7 +199,7 @@ def save_run(
     record = dict(meta)
     record.update({
         "run_id": run_id, "canvas": [w, h], "ming_size": list(layers[0].size),
-        "base_rgba_sha256": _sha256_file(base_path),
+        "base_rgba_sha256": sent_base_sha256 or _sha256_file(base_path),
         "parts": [{"index": i, "id": p.id, "label": p.label, "ming_name": p.ming_name,
                    "used": p.id != "background", "opaque_pixels": counts[p.id]}
                   for i, p in enumerate(PARTS, start=1)],

@@ -1,6 +1,8 @@
-﻿"""UI wiring checks that run in-process (no browser, no GPU)."""
+"""UI wiring checks that run in-process (no browser, no GPU)."""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -87,15 +89,24 @@ def test_empty_mask_and_missing_prompt_are_refused(ws):
     assert len(out[0]) == 2 and out[-1] == "候補を 2 枚作りました"
 
 
-def test_replacing_the_base_blocks_export_until_remade(ws, tmp_path):
+def test_replacing_the_base_asks_then_puts_old_results_away(ws, tmp_path):
     res = ws.redraw("face", _mask(20, 4, 50, 30), "笑顔")
     ws.adopt("face", "smile", "笑顔", res.job_id, 0)
     assert ws.run_check().ok
     _src(tmp_path / "in2.png", seed=9)
-    ws.import_base(tmp_path / "in2.png")  # R1.4
-    report = ws.run_check()
-    assert not report.ok
-    assert "face/smile" in next(i.detail for i in report.items if i.name == "基準絵の差し替え")
+    from tachiemaker.workspace import NeedsConfirm
+
+    with pytest.raises(NeedsConfirm, match="差分 1 件"):
+        ws.import_base(tmp_path / "in2.png")  # asks first; nothing changes
+    assert [v.id for v in ws.project.slot("face").variants] == ["default", "smile"]
+    info = ws.import_base(tmp_path / "in2.png", replace=True)
+    assert "差分 1 件" in info["moved"]
+    archive = Path(info["archive"])
+    assert (archive / "slots" / "face" / "smile" / "full.png").is_file() and (archive / "base").is_dir()
+    assert [v.id for v in ws.project.slot("face").variants] == ["default"]
+    assert ws.run_check().ok
+    with pytest.raises(ValueError, match="前の基準絵"):  # a candidate made on the old picture
+        ws.adopt("face", "smile", "笑顔", res.job_id, 0)
     res = ws.redraw("face", _mask(20, 4, 50, 30), "笑顔")  # remaking is allowed
     ws.adopt("face", "smile", "笑顔", res.job_id, 0)
     assert ws.run_check().ok

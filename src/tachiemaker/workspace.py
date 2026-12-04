@@ -13,6 +13,7 @@ Tabs:  基準絵 -> import_base / cut_background / base_preview / set_backend / 
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,17 @@ from .project import (
 )
 
 BACKGROUNDS = ("白", "黒", "市松")
+
+
+class NeedsConfirm(parts.PartsError):
+    """Replacing the base would put away results made from the old picture."""
+
+    def __init__(self, made: list[str]):
+        self.made = made
+        super().__init__(
+            "この基準絵から作った " + "・".join(made) + " があります。"
+            "差し替えると、前の絵・透過版・パーツ分け・差分は replaced フォルダにしまい（消しません）、"
+            "部位の差分は空に戻ります。よければ「差し替える」を押してください")
 
 
 def checkerboard(size: tuple[int, int], cell: int = 16) -> Image.Image:
@@ -118,27 +130,88 @@ class Workspace:
     def has_variants(self) -> bool:
         return any(v.id != "default" for s in self.project.slots for v in s.variants)
 
-    def import_base(self, src: str | Path) -> dict[str, Any]:
-        """Import the base picture. When its size differs from the canvas and no part
-        has been made yet, the canvas follows the picture (``info["canvas_changed"]``).
-        After parts exist the size must match (the parts would no longer line up)."""
+    def base_results(self) -> list[str]:
+        """What was made from the current base picture (shown before replacing it)."""
+        out: list[str] = []
+        if self.has_base() and parts.load_base(self.folder)[:, :, 3].min() < 255:
+            out.append("透過版")
+        if (self.folder / mingparts.MING_DIR / mingparts.CURRENT_FILE).is_file():
+            out.append("パーツ分け")
+        n = sum(1 for s in self.project.slots for v in s.variants if v.id != "default")
+        if n:
+            out.append(f"差分 {n} 件")
+        return out
+
+    def import_base(self, src: str | Path, replace: bool = False) -> dict[str, Any]:
+        """Import (or replace) the base picture.
+
+        Replacing a base that already has a part split or variants needs
+        ``replace=True`` (the UI asks first); otherwise ``NeedsConfirm`` lists them.
+        The old base, its transparent version, the part split and the variants are
+        then moved to ``replaced/<time>/`` (never deleted) and the slots start empty,
+        so nothing made from the old picture is used again. The canvas follows the
+        picture's size.
+        """
+        src = Path(src)
         with Image.open(src) as im:
             size = im.size
         old = (self.project.canvas.width, self.project.canvas.height)
-        changed = False
-        if size != old:
-            if self.has_variants():
-                raise parts.PartsError(
-                    f"絵の大きさ {size[0]}x{size[1]} がプロジェクト {old[0]}x{old[1]} と違います。"
-                    "パーツを作った後は大きさを変えられません。"
-                    f"{old[0]}x{old[1]} の絵を選ぶか、新しいプロジェクトを作ってください")
+        moved: list[str] = []
+        archive = ""
+        if self.has_base():
+            if parts.sha256_of(src) == self.current_base_sha():
+                info = json.loads((self.folder / "base" / "base.json").read_text(encoding="utf-8"))
+                return {**info, "canvas_changed": False, "old_canvas": list(old), "same": True,
+                        "moved": [], "archive": ""}
+            made = [x for x in self.base_results() if x != "透過版"]
+            if made and not replace:
+                raise NeedsConfirm(made)
+            moved = self.base_results()
+            archive = str(self._put_away_results())
+        changed = size != old
+        if changed:
             self.project.canvas.width, self.project.canvas.height = size
             self.save()
-            changed = True
         info = dict(parts.import_base(self.folder, src, self.project))
-        info["canvas_changed"] = changed
-        info["old_canvas"] = list(old)
+        info.update({"canvas_changed": changed, "old_canvas": list(old), "same": False,
+                     "moved": moved, "archive": archive})
         return info
+
+    def current_base_sha(self) -> str | None:
+        p = self.folder / "base" / "base.json"
+        if not p.is_file():
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8")).get("sha256")
+        except ValueError:
+            return None
+
+    def _put_away_results(self) -> Path:
+        """Move base/, ming/ and every variant folder to replaced/<time>/; reset the slots."""
+        import os
+        import time as _time
+
+        root = self.folder / "replaced"
+        dest = root / (_time.strftime("%Y%m%d-%H%M%S") + f"-{_time.time_ns() % 100000:05d}")
+        dest.mkdir(parents=True)
+        for name in ("base", mingparts.MING_DIR):
+            if (self.folder / name).exists():
+                os.replace(self.folder / name, dest / name)
+        for s in self.project.slots:
+            for v in s.variants:
+                vdir = parts.variant_dir(self.folder, s.id, v.id)
+                if v.id != "default" and vdir.exists():
+                    (dest / "slots" / s.id).mkdir(parents=True, exist_ok=True)
+                    os.replace(vdir, dest / "slots" / s.id / v.id)
+            s.variants = [v for v in s.variants if v.id == "default"]
+        (dest / "project.yaml").write_text(
+            (self.folder / "project.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+        self.save()
+        state = load_state(self.folder)
+        state.pop("stale_variants", None)
+        state.pop("base_sha256", None)  # a new picture, not a "changed base" (R1.4 is for kept parts)
+        save_state(self.folder, state)
+        return dest
 
     def canvas_size(self) -> tuple[int, int]:
         return (self.project.canvas.width, self.project.canvas.height)
@@ -273,17 +346,19 @@ class Workspace:
         except BackendError as exc:
             raise BackendError(f"パーツに分けられません: {exc}") from exc
         prompt = prompt if prompt and prompt.strip() else mingparts.default_prompt()
-        layers, seconds = client.decompose(compose.to_image(base), prompt, seed)
+        sent_sha = parts.base_rgba_sha(self.folder)
+        layers, seconds = client.decompose(compose.to_image(base), prompt, seed, tag=sent_sha[:12])
         return self.store_split(layers, {
             "seconds": round(seconds, 1), "prompt": prompt, "seed": int(seed),
             "workflow": client.path.name, "workflow_sha256": client.workflow_sha256,
             "models": client.models(), "url": comfy.url, "ming_size": list(client.work_size(base.shape[1], base.shape[0])),
-        })
+        }, sent_sha)
 
-    def store_split(self, layers: list[Image.Image], meta: dict[str, Any]) -> tuple[Image.Image, str]:
+    def store_split(self, layers: list[Image.Image], meta: dict[str, Any],
+                    sent_base_sha256: str | None = None) -> tuple[Image.Image, str]:
         """Save 11 Ming layers (Ming order) as the current split and add 目・眉・口."""
         run = mingparts.save_run(self.folder, layers, meta,
-                                 (self.project.canvas.width, self.project.canvas.height))
+                                 (self.project.canvas.width, self.project.canvas.height), sent_base_sha256)
         seconds = float(meta.get("seconds") or 0.0)
         added = []
         for sid, label in mingparts.NEW_SLOTS:

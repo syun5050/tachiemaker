@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -278,3 +280,99 @@ def mingparts_path():
     from tachiemaker.backends.comfyui import bundled_path
 
     return bundled_path("ming_layer_api.json")
+
+
+class SplitComfy(StubComfy):
+    """Records what is uploaded and lets a test change the base while Ming 'runs'."""
+
+    def __init__(self, classes, during_run=None):
+        super().__init__(classes)
+        self.uploads = []
+        self.during_run = during_run
+
+    def upload(self, img, name):
+        self.uploads.append((name, img.copy()))
+        return "tachiemaker/" + name
+
+    def run(self, graph, output_node, timeout_s=None):
+        if self.during_run:
+            self.during_run()
+        return super().run(graph, output_node, timeout_s)
+
+
+def _split_with(ws, comfy):
+    from tachiemaker.backends import ming as ming_mod
+
+    ws.backend = type("B", (), {})()  # not ComfyUI: split builds its own client
+    orig = ming_mod.MingLayerClient.__init__
+
+    def init(self, _comfy, *a, **k):
+        orig(self, comfy, *a, **k)
+
+    import tachiemaker.backends.comfyui as cu
+
+    class FakeBackend:
+        def __init__(self, *a, **k):
+            self.url = "stub"
+
+        def ping(self):
+            pass
+
+    return init, FakeBackend, cu
+
+
+def _flat(arr):
+    a = arr[:, :, 3:4] / 255.0
+    return np.rint(arr[:, :, :3] * a + 255 * (1 - a)).astype(np.uint8)
+
+
+def test_reimport_then_split_sends_the_new_picture(tmp_path, monkeypatch):
+    from tachiemaker.backends import ming as ming_mod
+    from tachiemaker.workspace import NeedsConfirm
+
+    wf = json.loads(mingparts_path().read_text(encoding="utf-8"))
+    classes = {n["class_type"] for k, n in wf.items() if not k.startswith("_")}
+    comfy = SplitComfy(classes)
+    init, FakeBackend, cu = _split_with(make_ws(tmp_path), comfy)
+    monkeypatch.setattr(ming_mod.MingLayerClient, "__init__", init)
+    monkeypatch.setattr(cu, "ComfyUIBackend", FakeBackend)
+    ws = Workspace.open(tmp_path)  # picture A, already split once by make_ws
+    a = compose.to_rgba(Image.open(tmp_path / "base" / "base_rgba.png"))
+    ws.split_parts()
+    assert np.array_equal(np.asarray(comfy.uploads[-1][1]), _flat(a))
+    # picture B, same size: the old split must not be used and B must be sent
+    layers_b = ming_layers(mouth=True)
+    b = base_from(layers_b)
+    b[:, :, :3] = 255 - b[:, :, :3]
+    Image.fromarray(b, "RGBA").save(tmp_path / "b.png")
+    with pytest.raises(NeedsConfirm, match="パーツ分け"):
+        ws.import_base(tmp_path / "b.png")
+    info = ws.import_base(tmp_path / "b.png", replace=True)
+    assert "パーツ分け" in info["moved"] and ws.ming() is None
+    assert not (tmp_path / "ming").exists() and (Path(info["archive"]) / "ming" / "current.json").is_file()
+    ws.split_parts()
+    sent = np.asarray(comfy.uploads[-1][1])
+    assert np.array_equal(sent, _flat(b)) and not np.array_equal(sent, _flat(a))
+    assert comfy.uploads[-1][0] != comfy.uploads[-2][0]
+    assert ws.ming() is not None
+
+
+def test_base_replaced_during_split_is_not_saved(tmp_path, monkeypatch):
+    from tachiemaker.backends import ming as ming_mod
+
+    wf = json.loads(mingparts_path().read_text(encoding="utf-8"))
+    classes = {n["class_type"] for k, n in wf.items() if not k.startswith("_")}
+    ws = make_ws(tmp_path, split=False)
+
+    def swap():  # the user re-imports another picture while Ming runs
+        arr = compose.to_rgba(Image.open(tmp_path / "base" / "base_rgba.png"))
+        arr[:, :, :3] = 255 - arr[:, :, :3]
+        Image.fromarray(arr, "RGBA").save(tmp_path / "base" / "base_rgba.png")
+
+    comfy = SplitComfy(classes, during_run=swap)
+    init, FakeBackend, cu = _split_with(ws, comfy)
+    monkeypatch.setattr(ming_mod.MingLayerClient, "__init__", init)
+    monkeypatch.setattr(cu, "ComfyUIBackend", FakeBackend)
+    with pytest.raises(ValueError, match="差し替えられた"):
+        ws.split_parts()
+    assert ws.ming() is None

@@ -67,6 +67,18 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha256_of(path: str | Path) -> str:
+    return _sha256(Path(path))
+
+
+def base_rgba_sha(folder: str | Path) -> str:
+    """SHA-256 of the picture every redraw and split is made from (base_rgba.png)."""
+    path = Path(folder) / "base" / "base_rgba.png"
+    if not path.is_file():
+        raise PartsError("基準絵がありません。先に取り込んでください")
+    return _sha256(path)
+
+
 # -- base picture ---------------------------------------------------------------
 def import_base(folder: str | Path, src: str | Path, project: Project) -> dict[str, Any]:
     """Copy a PNG/JPEG in unchanged (R1.1) and record size and SHA-256.
@@ -176,7 +188,10 @@ def run_edit(
     )
     check_edit_request(req)
     check_lora(backend, lora)
+    sha0 = base_rgba_sha(folder)
     raw = backend.edit(req)  # raises BackendError; nothing is written before this returns
+    if base_rgba_sha(folder) != sha0:
+        raise PartsError("描き直しの間に基準絵が差し替えられたので、この候補は使いません。もう一度描き直してください")
     if not raw:
         raise BackendError("バックエンドが候補を返しませんでした")
     for c in raw:
@@ -189,7 +204,7 @@ def run_edit(
         "lora": lora, "strength": strength, "seed": seed, "n": n, "denoise": denoise,
         "seeds": [seed + i for i in range(len(cands))],
         "backend": info.kind, "model": info.model, "workflow": info.workflow,
-        "backend_extra": dict(info.extra),
+        "backend_extra": dict(info.extra), "base_rgba_sha256": sha0,
     }, feather_px, mask_source)
 
 
@@ -207,6 +222,7 @@ def _store_job(
     _save_json(jdir / "job.json", {
         "job_id": job_id, "slot": slot_id, **record,
         "feather_px": feather, "mask_source": mask_source,
+        "base_rgba_sha256": record.get("base_rgba_sha256") or base_rgba_sha(folder),
     })
     previews = [
         compose.to_image(compose.build_variant(base, compose.to_rgba(c), np.asarray(mask_l), feather))
@@ -296,6 +312,12 @@ def adopt(
     job = json.loads(job_path.read_text(encoding="utf-8"))
     if job["slot"] != slot_id:
         raise PartsError(f"ジョブのスロット {job['slot']} と採用先 {slot_id} が違います")
+    made_on = job.get("base_rgba_sha256")
+    current = base_rgba_sha(folder)
+    if made_on is not None and made_on != current:
+        raise PartsError("この候補は前の基準絵から作ったものなので採用できません。もう一度描き直してください")
+    if made_on is None and job_path.stat().st_mtime < (folder / "base" / "base_rgba.png").stat().st_mtime:
+        raise PartsError("この候補は基準絵を差し替える前のものなので採用できません。もう一度描き直してください")
     cand_path = jdir / f"cand-{index}.png"
     if not cand_path.is_file():
         raise PartsError(f"候補 {index} がありません")

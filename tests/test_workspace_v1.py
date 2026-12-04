@@ -104,9 +104,11 @@ def test_import_follows_the_picture_size_until_parts_exist(tmp_path):
     res = ws.redraw("face", _mask(24, 2, 52, 22), "x")
     ws.adopt("face", "smile", "笑顔", res.job_id, 0)
     Image.new("RGBA", (W * 2, H * 2), (1, 2, 3, 255)).save(tmp_path / "big.png")
-    with pytest.raises(ValueError, match="大きさを変えられません"):
+    with pytest.raises(ValueError, match="差し替える"):  # parts exist: ask first, change nothing
         ws.import_base(tmp_path / "big.png")
     assert ws.canvas_size() == (W, H)
+    ws.import_base(tmp_path / "big.png", replace=True)  # parts put away, canvas follows
+    assert ws.canvas_size() == (W * 2, H * 2)
 
 
 def test_free_port_is_picked_and_busy_port_is_explained():

@@ -107,8 +107,11 @@ class MingLayerClient:
         if problems:
             raise BackendError("ComfyUI で Ming を使えません: " + "; ".join(problems))
 
-    def decompose(self, base: Image.Image, prompt: str, seed: int = 42) -> tuple[list[Image.Image], float]:
-        """11 RGBA layers (Ming order) and the seconds the run took (upload to last image)."""
+    def decompose(self, base: Image.Image, prompt: str, seed: int = 42,
+                  tag: str = "") -> tuple[list[Image.Image], float]:
+        """11 RGBA layers (Ming order) and the seconds the run took (upload to last image).
+        ``tag`` (the base picture's hash) goes into the uploaded file name, so ComfyUI's
+        input folder shows which picture each run used."""
         if int(seed) < 0:
             raise BackendError(f"シードは0以上にしてください（今は {seed}）")
         if not prompt.strip():
@@ -117,7 +120,7 @@ class MingLayerClient:
         flat = Image.new("RGB", rgba.size, (255, 255, 255))  # Ming sees the picture on white
         flat.paste(rgba, (0, 0), rgba)
         t0 = time.monotonic()
-        name = self.comfy.upload(flat, f"ming-base-{uuid.uuid4().hex[:8]}.png")
+        name = self.comfy.upload(flat, f"ming-base-{tag + '-' if tag else ''}{uuid.uuid4().hex[:8]}.png")
         graph = copy.deepcopy(self.graph)
         size = self.work_size(*rgba.size)
         self._set_size(graph, *size)
