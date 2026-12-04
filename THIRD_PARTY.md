@@ -53,6 +53,23 @@ VAE (flux2-vae_small.safetensors) and an optional style LoRA slot. None of
 these files is included in this repository; obtain them from their sources
 and follow their terms.
 
+## Ming-Image-0.2-Design-Layer (inclusionAI)
+
+- Purpose: optional part split ("パーツに分ける") into 11 RGBA layers, run by
+  the bundled ComfyUI workflow src/tachiemaker/backends/workflows/ming_layer_api.json
+  (ComfyUI standard nodes only).
+- Original model: https://huggingface.co/inclusionAI/Ming-Image-0.2-Design-Layer
+  (revision 8cee63bf56703672f8a3a3b0a92fb34b9424d1ec at the time of checking)
+- ComfyUI files used by the workflow: https://huggingface.co/Comfy-Org/Ming-Image
+  (revision 6d403d8d73dcad7de33d60c856ceeb1e6a90e591 at the time of checking)
+  - diffusion_models/ming_image_0.2_design_layer_int8_convrot.safetensors
+  - text_encoders/ming_image_0.2_ling_mini_2.0_layer_w4a8.safetensors
+  - vae/ming_image_vae_bf16.safetensors
+- Licence: MIT (both repositories; the model cards carry license:mit).
+- Retrieved/checked: 2026-12-04
+- The weights are not included in this repository. They are loaded by the
+  user's own ComfyUI server.
+
 ## Original sample assets
 
 The portrait at examples/original/imports/full/idle__neutral.png and the

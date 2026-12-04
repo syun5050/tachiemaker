@@ -165,6 +165,26 @@ backend:
 
 対応するモデル系（MOSS-Image）の LoRA を ComfyUI の `models/loras` に置くと、「基準絵」タブの「画風 LoRA」に出てきます。選んで強さを決め、「LoRA を設定」を押します。「なし」を選ぶと LoRA の枠をワークフローから外して動かします（その LoRA のファイルが ComfyUI に無くても動きます）。LoRA の学習はこのツールの対象外です。
 
+### パーツ分け（Ming-Image 0.2 Design-Layer、任意）
+
+「基準絵」タブの「🧩 パーツに分ける」で、透過済みの基準絵を 11 レイヤーに分けます（前髪・目・眉・口・頭・上着・腕・スカート・脚・後ろ髪・背景）。背景レイヤーは使いません。
+
+- モデルの入手元: [inclusionAI/Ming-Image-0.2-Design-Layer](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design-Layer)（元のモデル）。ComfyUI 用のファイルは [Comfy-Org/Ming-Image](https://huggingface.co/Comfy-Org/Ming-Image) にあります。
+- ライセンス: どちらも MIT です。
+- 必要なファイル（3つ）:
+
+  | 種類 | ファイル名 | 置き場所 |
+  | --- | --- | --- |
+  | 本体 | `ming_image_0.2_design_layer_int8_convrot.safetensors` | `models/diffusion_models` |
+  | テキストエンコーダ | `ming_image_0.2_ling_mini_2.0_layer_w4a8.safetensors` | `models/text_encoders` |
+  | VAE | `ming_image_vae_bf16.safetensors` | `models/vae` |
+
+- 使うワークフローは同梱の `ming_layer_api.json` です（ComfyUI の標準ノードだけ。832×1216・12 ステップ・CFG 2.0）。カスタムノードは要りません。
+- 目安（RTX 5090 Laptop 24GB で 1 回計測）: VRAM 約 22GB、処理時間 約 280 秒。
+- 分けたあと、目・眉・口の差分は Ming のレイヤーの形をマスクにして描き直します（塗らなくて構いません）。眉は上下に広げた範囲を使います。口のレイヤーがほぼ空のときは、今までどおり塗ったマスクを使います。腕は Ming の腕の形を少し広げて使い、手の周りは Ming の透明度をそのまま使います。
+- PSD はパーツごとのレイヤー（後ろ髪が一番下、前髪が一番上）と、目・眉・口・腕などのフォルダで書き出します。
+- **Ming が使えないとき**（エンジンが mock、ComfyUI に Ming のノードやファイルが無い、など）は、理由を表示して何も変えません。今までどおりマスクを塗る方法で、PSD も今までの形（土台＋部位フォルダ）で動きます。
+
 ---
 
 ## 使い方（4つのタブ）
@@ -232,6 +252,7 @@ MOSS は **絵全体** を描き直します。Tachiemaker はそのうち **マ
 | 編集 LoRA [chinoll/Moss-Image-Edit](https://huggingface.co/chinoll/Moss-Image-Edit) | コードは GPLv3。**重みのライセンスは配布元に明記がありません** | しない |
 | [skytnt/anime-seg](https://huggingface.co/skytnt/anime-seg) `isnetis.onnx` | Apache-2.0 | しない |
 | ONNX Runtime | MIT | pip で入る |
+| [Ming-Image-0.2-Design-Layer（inclusionAI）](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design-Layer)。ComfyUI 用は [Comfy-Org/Ming-Image](https://huggingface.co/Comfy-Org/Ming-Image) | MIT | しない |
 
 詳しくは [THIRD_PARTY.md](THIRD_PARTY.md) を見てください。
 
