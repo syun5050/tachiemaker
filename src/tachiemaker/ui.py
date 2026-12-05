@@ -32,7 +32,7 @@ from .workspace import BACKGROUNDS, NeedsConfirm, Workspace, mask_from_editor, o
 _EXPECTED = (BackendError, OverlapError, PartsError, ExportError, ValueError, KeyError, OSError)
 _NO_LORA = "（なし）"
 _CHECK_HEADERS = ["項目", "結果", "内容"]
-MAX_SLOTS = 12  # dropdowns prepared on the 組み合わせ tab
+MAX_SLOTS = 16  # dropdowns prepared on the 組み合わせ tab
 
 THEME = gr.themes.Soft(
     primary_hue="pink",

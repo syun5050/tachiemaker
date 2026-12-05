@@ -100,7 +100,7 @@ def test_almost_empty_mouth_falls_back_to_the_painted_mask(tmp_path):
 def test_arm_mask_is_grown_and_keeps_ming_alpha_at_the_hands(tmp_path):
     ws = make_ws(tmp_path)
     run = ws.ming()
-    arms = mingparts.arm_masks(run, ws.project.feather_px)
+    arms = mingparts.arm_masks(run, ws.project.feather_px, mingparts.ARM_GROW_PX)  # unscaled growth
     right, left = arms["right-arm"], arms["left-arm"]
     assert not ((right > 0) & (left > 0)).any()
     g = mingparts.ARM_GROW_PX
@@ -143,7 +143,7 @@ def test_faint_edge_pixels_take_the_nearest_part(tmp_path):
 
 def test_ming_flow_to_parts_psd(tmp_path):
     ws = make_ws(tmp_path)
-    assert [s.id for s in ws.project.slots][-3:] == ["eyes", "eyebrows", "mouth"]
+    assert [s.id for s in ws.project.slots] == [d.id for d in mingparts.SLOT_TABLE]  # 表情 (empty) dropped
     assert ws.project.slot("eyes").variants[0].label == "通常"
     res = ws.redraw("eyes", None, "笑い", seed=1)
     assert json.loads((tmp_path / "jobs" / res.job_id / "job.json").read_text("utf-8"))["mask_source"] == "ming"
@@ -169,7 +169,8 @@ def test_ming_flow_to_parts_psd(tmp_path):
     top = [l.name for l in psd]  # bottom to top
     assert top[0] == "後ろ髪" and top[-1] == "前髪"
     groups = {l.name: [c.name for c in l] for l in psd if l.is_group()}
-    assert {"目", "眉", "口", "右腕", "左腕"} <= set(groups)
+    assert set(groups) == {"目", "口", "右腕"}  # only used slots get a folder (R2.1)
+    assert "眉" in top and not psd[top.index("眉")].is_group()  # unused: the part, one layer
     assert sorted(groups["目"]) == sorted(["通常", "笑い"])
     assert top.index("目") > top.index("頭") > top.index("上着") > top.index("右腕") > top.index("スカート")
 

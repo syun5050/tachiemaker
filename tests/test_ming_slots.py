@@ -1,0 +1,186 @@
+"""Slots that follow the Ming parts (polish-ming-slots tasks 3-6), no GPU."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import yaml
+from PIL import Image
+
+from tachiemaker import compose, mingparts, parts
+from tachiemaker.workspace import Workspace
+
+from test_ming_v1 import H, W, base_from, make_ws, ming_layers
+
+
+def _paint(y0, y1, x0, x1) -> Image.Image:
+    m = np.zeros((H, W), np.uint8)
+    m[y0:y1, x0:x1] = 255
+    return Image.fromarray(m, "L")
+
+
+def _use(ws, slot_id, mask=None, vid="v1"):
+    res = ws.redraw(slot_id, mask, "x", seed=1)
+    ws.adopt(slot_id, vid, "差分" + vid, res.job_id, 0)
+    return res
+
+
+MING_IDS = [d.id for d in mingparts.SLOT_TABLE if d.how != "paint"]
+
+
+def test_split_sets_up_the_table_slots_in_order(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    assert [s.id for s in ws.project.slots] == [d.id for d in mingparts.SLOT_TABLE]
+    assert ws.project.slot("legs").label == "脚" and ws.project.slot("head").label == "顔（肌）"
+    assert all(ws.ming_handles(s) for s in MING_IDS) and not ws.ming_handles("accessory")
+
+
+def test_unused_slots_have_no_range(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    ranges = parts.slot_ranges(tmp_path, ws.project)
+    assert not any(r.any() for r in ranges.values())
+    _use(ws, "eyes")
+    ranges = parts.slot_ranges(tmp_path, ws.project)
+    assert ranges["eyes"].any() and not ranges["eyebrows"].any() and not ranges["topwear"].any()
+
+
+def test_every_ming_slot_used_ranges_never_overlap_and_outside_is_the_base(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    # 12 px here: the grown parts fight a lot (the tiny face keeps 0, or no skin would be left)
+    ws.project.slot_grow_px = {s: 0 if s in ("eyes", "eyebrows", "mouth") else 128 for s in MING_IDS}
+    ws.save()
+    for sid in MING_IDS:
+        _use(ws, sid)
+    ranges = parts.slot_ranges(tmp_path, ws.project)
+    assert all(ranges[s].any() for s in MING_IDS)
+    assert compose.find_overlaps(ranges) == []
+    base = parts.load_base(tmp_path)
+    for sid in MING_IDS:
+        vdir = parts.variant_dir(tmp_path, sid, "v1")
+        full = compose.to_rgba(Image.open(vdir / "full.png"))
+        assert compose.outside_identical(full, base, compose.to_mask(Image.open(vdir / "mask.png")))
+    # all 2^10 combinations are slow; the PSD of a few used slots is checked in test_ming_flow_to_parts_psd
+
+
+def test_grown_part_stays_out_of_other_used_shapes(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    ws.project.slot_grow_px = {"topwear": 128, "bottomwear": 128}
+    ws.save()
+    _use(ws, "topwear")
+    alone = parts.slot_ranges(tmp_path, ws.project)["topwear"]
+    assert alone[72, 40]  # grows into the (unused) skirt
+    _use(ws, "bottomwear")  # now the skirt is used: topwear backs off its shape
+    ranges = parts.slot_ranges(tmp_path, ws.project)
+    run = ws.ming()
+    shapes = mingparts.slot_shapes(run, parts.load_base(tmp_path)[:, :, 3])
+    assert not (ranges["topwear"] & shapes["bottomwear"]).any()
+    assert not (ranges["bottomwear"] & shapes["topwear"]).any()
+    assert ws.run_check().ok  # the adopted topwear variant is cut to its new range, no stop
+
+
+def test_contested_pixels_go_to_the_nearer_shape_then_ming_order():
+    a = np.zeros((1, 9), bool)
+    b = np.zeros((1, 9), bool)
+    a[0, 0] = True
+    b[0, 6] = True
+    want = np.full((1, 9), 255, np.uint8)
+    out = mingparts.resolve_ranges({"topwear": want, "bottomwear": want},
+                                   {"topwear": a, "bottomwear": b}, ["topwear", "bottomwear"])
+    assert list(np.nonzero(out["topwear"][0])[0]) == [0, 1, 2, 3]  # 3 is a tie: topwear is in front
+    assert list(np.nonzero(out["bottomwear"][0])[0]) == [4, 5, 6, 7, 8]
+    assert not ((out["topwear"] > 0) & (out["bottomwear"] > 0)).any()
+
+
+def test_growth_follows_picture_width_and_project_value():
+    from tachiemaker.project import new_project
+
+    p = new_project("x", 1024, 1024)
+    assert parts.grows(p, 1024)["topwear"] == 8 and parts.grows(p, 512)["topwear"] == 4
+    p.slot_grow_px = {"topwear": 20}
+    assert parts.grows(p, 2048)["topwear"] == 40 and parts.grows(p, 1024)["legs"] == 8
+    with pytest.raises(ValueError):
+        new_project("x", 8, 8, slot_grow_px={"topwear": 999})
+
+
+def test_painted_addition_is_kept_and_a_collision_stops(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    res = _use(ws, "right-arm", _paint(30, 40, 4, 12))  # a raised arm, beside the head
+    assert (parts.variant_dir(tmp_path, "right-arm", "v1") / "painted.png").is_file()
+    assert parts.slot_ranges(tmp_path, ws.project)["right-arm"][35, 6]
+    assert res.job_id
+    _use(ws, "back-hair")
+    with pytest.raises(ValueError, match="左腕.*後ろ髪"):  # painting over the used back hair's shape
+        ws.redraw("left-arm", _paint(30, 40, 26, 40), "x")
+
+
+def test_old_project_yaml_opens_and_keeps_old_face_and_legs(tmp_path):
+    ws = make_ws(tmp_path, split=False)
+    assert [s.id for s in ws.project.slots] == ["right-arm", "left-arm", "face", "legs", "accessory"]
+    _use(ws, "face", _paint(30, 40, 40, 56))
+    _use(ws, "legs", _paint(90, 110, 40, 56))
+    data = yaml.safe_load((tmp_path / "project.yaml").read_text("utf-8"))
+    data.pop("slot_grow_px", None)  # written by the older version
+    (tmp_path / "project.yaml").write_text(yaml.safe_dump(data, allow_unicode=True), "utf-8")
+    ws = Workspace.open(tmp_path)
+    ws.store_split([Image.fromarray(a, "RGBA") for a in ming_layers(True)], {"seconds": 1.0})
+    ids = [s.id for s in ws.project.slots]
+    assert "face" in ids and ids.count("legs") == 1
+    assert ws.project.slot("legs").label == mingparts.LEGACY_LEGS_LABEL
+    assert not ws.ming_handles("legs") and not ws.ming_handles("face")
+    before = compose.to_mask(Image.open(parts.variant_dir(tmp_path, "legs", "v1") / "mask.png")) > 0
+    assert np.array_equal(parts.slot_ranges(tmp_path, ws.project)["legs"], before)
+    assert ws.run_check().ok
+
+
+def test_old_project_without_variants_switches_to_ming(tmp_path):
+    ws = make_ws(tmp_path, split=False)
+    ws.store_split([Image.fromarray(a, "RGBA") for a in ming_layers(True)], {})
+    assert "face" not in [s.id for s in ws.project.slots]
+    assert ws.project.slot("legs").label == "脚" and ws.ming_handles("legs")
+
+
+def test_without_ming_the_five_old_slots_stay_painted(tmp_path):
+    ws = make_ws(tmp_path, split=False)
+    assert [s.label for s in ws.project.slots] == ["右腕", "左腕", "表情", "足", "小物"]
+    assert not any(ws.ming_handles(s.id) for s in ws.project.slots)
+    with pytest.raises(ValueError, match="マスク"):
+        ws.redraw("legs", None, "x")
+    _use(ws, "legs", _paint(90, 110, 40, 56))
+    r = parts.slot_ranges(tmp_path, ws.project)
+    assert r["legs"].sum() == 20 * 16 and not r["right-arm"].any()
+
+
+def test_empty_part_needs_painting(tmp_path):
+    layers = ming_layers(True)
+    layers[mingparts.PART_INDEX["back-hair"]][:] = 0  # Ming found no back hair
+    ws = Workspace.create(tmp_path, "m", W, H)
+    Image.fromarray(base_from(layers), "RGBA").save(tmp_path / "in.png")
+    ws.import_base(tmp_path / "in.png")
+    ws.store_split([Image.fromarray(a, "RGBA") for a in layers], {})
+    with pytest.raises(ValueError, match="後ろ髪"):
+        ws.redraw("back-hair", None, "x")
+
+
+def test_brow_under_the_front_hair_stays_the_brows(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    _use(ws, "front-hair")
+    _use(ws, "eyebrows")
+    _use(ws, "eyes")
+    r = parts.slot_ranges(tmp_path, ws.project)
+    assert r["eyebrows"][20:23, 39:43].all()  # rows 19..21 are under the front hair
+    assert not r["front-hair"][20:23, 39:43].any()
+    rows = np.nonzero(r["eyebrows"][:, 40])[0]
+    assert rows.min() <= 16  # the 困り眉 room above the brow is kept too
+    assert compose.find_overlaps(r) == [] and ws.run_check().ok
+
+
+def test_saved_variant_files_are_not_rewritten_when_a_range_shrinks(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    ws.project.slot_grow_px = {"topwear": 128}
+    ws.save()
+    _use(ws, "topwear")
+    vdir = parts.variant_dir(tmp_path, "topwear", "v1")
+    before = {n: (vdir / n).read_bytes() for n in ("mask.png", "full.png", "candidate.png")}
+    _use(ws, "bottomwear")
+    ws.export()
+    assert {n: (vdir / n).read_bytes() for n in before} == before

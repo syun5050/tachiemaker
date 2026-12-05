@@ -138,6 +138,18 @@ class Project(_Strict):
     style: StyleConfig = Field(default_factory=StyleConfig)
     feather_px: int = Field(default=4, ge=0, le=64)
     slots: list[Slot] = Field(default_factory=default_slots)
+    # Growth of a Ming slot range in pixels on a 1024 px wide picture (slot ID -> px).
+    # Missing slots use the default in mingparts.SLOT_TABLE.
+    slot_grow_px: dict[str, int] = Field(default_factory=dict)
+
+    @field_validator("slot_grow_px")
+    @classmethod
+    def _v_grow(cls, v: dict[str, int]) -> dict[str, int]:
+        for k, px in v.items():
+            validate_id(k, "スロット ID")
+            if not 0 <= px <= 128:
+                raise ValueError(f"{k} の範囲の広さ {px} は 0〜128 にしてください")
+        return v
 
     @field_validator("name")
     @classmethod

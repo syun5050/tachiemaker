@@ -163,6 +163,7 @@ def run_edit(
     estimator: Any = None,
     feather_px: float | None = None,
     mask_source: str = "painted",
+    painted: np.ndarray | None = None,
 ) -> JobResult:
     """Redraw, then keep only the inside of the mask (outside = base, byte for byte).
 
@@ -205,18 +206,21 @@ def run_edit(
         "seeds": [seed + i for i in range(len(cands))],
         "backend": info.kind, "model": info.model, "workflow": info.workflow,
         "backend_extra": dict(info.extra), "base_rgba_sha256": sha0,
-    }, feather_px, mask_source)
+    }, feather_px, mask_source, painted)
 
 
 def _store_job(
     folder: Path, project: Project, base: np.ndarray, slot_id: str, mask_l: Image.Image,
     cands: list[Image.Image], record: dict[str, Any], feather_px: float | None, mask_source: str,
+    painted: np.ndarray | None = None,
 ) -> JobResult:
     """Write jobs/<job_id>/ (mask, candidates, job.json) and make the previews."""
     feather = project.feather_px if feather_px is None else feather_px
     job_id = _job_id(slot_id, int(record.get("seed") or 0))
     jdir = folder / "jobs" / job_id
     _save_png(mask_l, jdir / "mask.png")
+    if painted is not None:  # 塗り足し on a Ming range: kept apart, it stays part of the range
+        _save_png(Image.fromarray(np.where(painted > 0, 255, 0).astype(np.uint8), "L"), jdir / "painted.png")
     for i, c in enumerate(cands):
         _save_png(c, jdir / f"cand-{i}.png")
     _save_json(jdir / "job.json", {
@@ -242,6 +246,7 @@ def import_candidate(
     source: dict[str, Any] | None = None,
     feather_px: float | None = None,
     mask_source: str = "painted",
+    painted: np.ndarray | None = None,
 ) -> JobResult:
     """R3.4: a same-size picture redrawn elsewhere becomes a candidate; only the mask inside is used."""
     folder = Path(folder)
@@ -267,7 +272,7 @@ def import_candidate(
         arr = np.asarray(rgba, dtype=np.uint8).copy()
         arr[:, :, 3] = base[:, :, 3]  # no alpha given: keep the base silhouette
         rgba = Image.fromarray(arr, "RGBA")
-    return _store_job(folder, project, base, slot_id, mask_l, [rgba], record, feather_px, mask_source)
+    return _store_job(folder, project, base, slot_id, mask_l, [rgba], record, feather_px, mask_source, painted)
 
 
 def _with_alpha(cand: Image.Image, base: np.ndarray, estimator: Any) -> Image.Image:
@@ -338,12 +343,19 @@ def adopt(
     _save_png(mask, vdir / "mask.png")
     _save_png(cand, vdir / "candidate.png")
     _save_png(compose.to_image(full), vdir / "full.png")
+    painted_src = jdir / "painted.png"
+    if painted_src.is_file():
+        _save_png(Image.open(painted_src).convert("L"), vdir / "painted.png")
+    elif (vdir / "painted.png").is_file():
+        os.remove(vdir / "painted.png")  # the variant was remade without painting
     meta = {k: job[k] for k in (
         "prompt", "negative", "lora", "strength", "seed", "backend", "model", "workflow",
         "denoise", "feather_px")}
     seeds = job.get("seeds") or []
     meta["feather_px"] = feather
     meta["mask_source"] = job.get("mask_source", "painted")
+    if meta["mask_source"] == "ming":
+        meta["painted"] = painted_src.is_file()
     meta.update({"job_id": job_id, "index": index, "variant": variant_id, "slot": slot_id,
                  "candidate_seed": seeds[index] if index < len(seeds) else job["seed"] + index})
     _save_json(vdir / "meta.json", meta)
@@ -368,17 +380,129 @@ def slot_masks(folder: str | Path, project: Project, slot_id: str) -> list[np.nd
     return out
 
 
-def slot_ranges(folder: str | Path, project: Project) -> dict[str, np.ndarray]:
-    """``R_s`` per slot. With a current Ming split, the Ming shape of 目・眉・口・腕
-    is part of the range even before any variant exists."""
+def _variant_meta(folder: str | Path, slot_id: str, variant_id: str) -> dict[str, Any]:
+    p = variant_dir(folder, slot_id, variant_id) / "meta.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    except ValueError:
+        return {}
+
+
+def used_slots(project: Project, redrawing: str | None = None) -> list[str]:
+    """Slots in use: with a variant besides 「基準絵のまま」, or being redrawn now (design 2.1)."""
+    return [s.id for s in project.slots
+            if s.id == redrawing or any(v.id != "default" for v in s.variants)]
+
+
+def is_legacy_painted(folder: str | Path, project: Project, slot_id: str) -> bool:
+    """A table slot whose variants were painted before Ming made its range (the old 足,
+    or a 口 painted while its layer was empty) stays painted. 腕 never: there Ming and
+    the old painted masks are combined, as before."""
+    d = mingparts.SLOT_DEFS.get(slot_id)
+    if d is None or d.how in ("arm", "paint"):
+        return False
+    return any(v.id != "default" and _variant_meta(folder, slot_id, v.id).get("mask_source", "painted") != "ming"
+               for v in project.slot(slot_id).variants)
+
+
+def ming_makes(folder: str | Path, project: Project, run: mingparts.MingRun | None, slot_id: str) -> bool:
+    """True when this slot's range comes from the Ming split (no painting needed)."""
+    return mingparts.makes_range(run, slot_id) and not is_legacy_painted(folder, project, slot_id)
+
+
+def grows(project: Project, width: int) -> dict[str, int]:
+    """Growth in pixels at this picture width for every table slot (``slot_grow_px`` overrides)."""
+    return {d.id: mingparts.scaled_px(project.slot_grow_px.get(d.id, d.grow), width)
+            for d in mingparts.SLOT_TABLE}
+
+
+def painted_additions(folder: str | Path, project: Project, slot_id: str) -> list[np.ndarray]:
+    """What was painted on top of a Ming range, per variant (塗り足し, R1.4).
+
+    Variants made before this was recorded keep their whole mask (the old union)."""
+    out = []
+    for v in project.slot(slot_id).variants:
+        if v.id == "default":
+            continue
+        vdir = variant_dir(folder, slot_id, v.id)
+        meta = _variant_meta(folder, slot_id, v.id)
+        if "painted" in meta:
+            if meta["painted"] and (vdir / "painted.png").is_file():
+                out.append(compose.to_mask(Image.open(vdir / "painted.png")))
+            continue
+        if meta.get("mask_source") == "ming" and slot_id in mingparts.FACE_SLOTS:
+            continue  # old 目・眉・口: the Ming shape only, nothing was painted
+        if (vdir / "mask.png").is_file():
+            out.append(compose.to_mask(Image.open(vdir / "mask.png")))
+    return out
+
+
+def ming_weights(folder: str | Path, project: Project, run: mingparts.MingRun, base: np.ndarray,
+                 used: list[str]) -> dict[str, np.ndarray]:
+    ids = [s for s in used if ming_makes(folder, project, run, s)]
+    return mingparts.ming_ranges(run, base[:, :, 3], grows(project, base.shape[1]), project.feather_px, ids)
+
+
+def slot_ranges(folder: str | Path, project: Project, redrawing: str | None = None,
+                painted: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    """``R_s`` per slot.
+
+    With a current Ming split, a used slot from the table gets its range from Ming
+    (which never overlaps another Ming range) plus what was painted on top.
+    Unused slots have no range. Other slots: the union of their variant masks, as
+    before. ``redrawing`` / ``painted`` add the redraw being prepared."""
     base = load_base(folder)
     shape = base.shape[:2]
-    extra = mingparts.range_masks(folder, [s.id for s in project.slots], project.feather_px)
-    return {
-        s.id: compose.slot_range(slot_masks(folder, project, s.id) + ([extra[s.id]] if s.id in extra else []),
-                                 shape)
-        for s in project.slots
-    }
+    run = mingparts.load_current(folder)
+    used = used_slots(project, redrawing)
+    weights = ming_weights(folder, project, run, base, used) if run is not None else {}
+    out = {}
+    for s in project.slots:
+        if run is not None and ming_makes(folder, project, run, s.id):
+            masks = ([weights[s.id]] if s.id in weights else []) + painted_additions(folder, project, s.id)
+        else:
+            masks = slot_masks(folder, project, s.id)
+        if s.id == redrawing and painted is not None:
+            masks.append(painted)
+        out[s.id] = compose.slot_range(masks, shape)
+    return out
+
+
+def redraw_mask(folder: str | Path, project: Project, slot_id: str,
+                painted: np.ndarray | None) -> mingparts.RedrawMask:
+    """The mask a redraw of ``slot_id`` uses.
+
+    - A table slot with a Ming split: its Ming range (design 2), plus what was
+      painted (塗り足し). Stops when that range would hit another used slot's.
+    - 口 with an almost empty Ming layer, 小物, other slots, or no split: the
+      painted mask, as before.
+    """
+    project.slot(slot_id)
+    run = mingparts.load_current(folder)
+    if run is None or not ming_makes(folder, project, run, slot_id):
+        if painted is None:
+            if run is not None and slot_id == "mouth" and mingparts.mouth_is_empty(run):
+                raise PartsError("口のレイヤーがほぼ空なので、今までどおり口の範囲を塗ってください")
+            raise PartsError("マスクが塗られていません")
+        note = ("口のレイヤーがほぼ空なので、塗ったマスクを使いました"
+                if run is not None and slot_id == "mouth" and mingparts.mouth_is_empty(run) else "")
+        return mingparts.RedrawMask(painted, "painted", note)
+    base = load_base(folder)
+    w = ming_weights(folder, project, run, base, used_slots(project, slot_id)).get(slot_id)
+    m = np.zeros(base.shape[:2], np.uint8) if w is None else w
+    if painted is not None:
+        painted = np.where(painted > 0, 255, 0).astype(np.uint8)
+        m = np.maximum(m, compose.inner_feather(painted, project.feather_px))
+    if not m.any():
+        raise PartsError(f"Ming のパーツ「{project.slot(slot_id).label}」が空なので、描き直す範囲を塗ってください")
+    ranges = slot_ranges(folder, project, slot_id, painted)
+    hits = [o for o in compose.find_overlaps(ranges) if slot_id in (o.slot_a, o.slot_b)]
+    if hits:
+        names = "・".join(project.slot(o.slot_b if o.slot_a == slot_id else o.slot_a).label for o in hits)
+        raise PartsError(f"「{project.slot(slot_id).label}」の範囲が {names} の範囲とぶつかります"
+                         f"（{sum(o.pixels for o in hits)} 画素）。塗り足した所を減らしてください")
+    note = "Ming のパーツの形から範囲を作りました" + ("（塗った範囲も足しました）" if painted is not None else "")
+    return mingparts.RedrawMask(m, "ming", note, painted)
 
 
 def rebuild_layers(folder: str | Path, project: Project) -> dict[str, np.ndarray]:

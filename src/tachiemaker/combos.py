@@ -504,12 +504,7 @@ def check_project(folder, project) -> ProjectCheck:
     from . import mingparts as mp
 
     ming = mp.load_current(folder)
-    extra = mp.range_masks(folder, [s.id for s in project.slots], project.feather_px) if ming else {}
-    ranges = {
-        s.id: cp.slot_range([m for (sid, _), m in masks.items() if sid == s.id]
-                            + ([extra[s.id]] if s.id in extra else []), (h, w))
-        for s in project.slots
-    }
+    ranges = pt.slot_ranges(folder, project)  # the same ranges the PSD uses
     overlaps = cp.find_overlaps(ranges)
     items.append(CheckItem("スロット範囲の重なり", not overlaps,
                            "; ".join(o.describe() for o in overlaps) or "重なりなし"))

@@ -8,6 +8,10 @@ Ming's layer order is top to bottom (layer 1 = front hair, 11 = background).
 The background layer is kept on disk but not used.
 
 What the shapes are used for:
+- Slots: ``SLOT_TABLE`` lists one slot per part (arms split in two). A USED slot
+  (with a variant) gets its range from its part's shape, grown a little; grown
+  pixels never enter another used slot's shape, and two grown parts split a
+  contested pixel by distance (``resolve_ranges``). Unused slots have no range.
 - 目・眉・口: the visible part of each layer is the redraw mask (and the slot
   range), so the face shading around them is never redrawn. The three masks
   never overlap. A nearly empty mouth layer falls back to the painted mask.
@@ -71,16 +75,41 @@ PARTS: tuple[Part, ...] = (
 KEPT: tuple[Part, ...] = PARTS[:-1]  # the background layer is dropped
 PART_INDEX = {p.id: i for i, p in enumerate(PARTS)}
 
-# Slots whose masks come from Ming, and the slots added by "パーツに分ける".
 FACE_SLOTS: dict[str, str] = {"eyes": "eyes", "eyebrows": "eyebrows", "mouth": "mouth"}
 ARM_SLOTS: dict[str, str] = {"right-arm": "right", "left-arm": "left"}  # right arm = left side of the picture
-NEW_SLOTS: tuple[tuple[str, str], ...] = (("eyes", "目"), ("eyebrows", "眉"), ("mouth", "口"))
-NEW_SLOT_DEFAULT_LABEL = "通常"
-# Where a slot's folder goes in the PSD: just above this part. Others go on top.
-SLOT_PART: dict[str, str] = {
-    "eyes": "eyes", "eyebrows": "eyebrows", "mouth": "mouth",
-    "right-arm": "arms", "left-arm": "arms", "face": "head", "legs": "legs",
-}
+
+
+@dataclass(frozen=True)
+class SlotDef:
+    id: str
+    label: str
+    part: str | None  # the Ming part; None = painted (小物)
+    how: str  # grow / eyes / eyebrows / mouth / head / arm / paint
+    grow: int  # default growth in pixels on a 1024 px wide picture
+
+
+# The slots "パーツに分ける" sets up, in Ming order (= the order of the slot list).
+SLOT_TABLE: tuple[SlotDef, ...] = (
+    SlotDef("front-hair", "前髪", "front-hair", "grow", 6),
+    SlotDef("eyes", "目", "eyes", "eyes", 0),
+    SlotDef("eyebrows", "眉", "eyebrows", "eyebrows", 0),  # 0 = the brow range as it is (BROW_SPAN)
+    SlotDef("mouth", "口", "mouth", "mouth", 4),
+    SlotDef("head", "顔（肌）", "head", "head", 0),
+    SlotDef("topwear", "上着", "topwear", "grow", 8),
+    SlotDef("right-arm", "右腕", "arms", "arm", 12),
+    SlotDef("left-arm", "左腕", "arms", "arm", 12),
+    SlotDef("bottomwear", "スカート", "bottomwear", "grow", 8),
+    SlotDef("legs", "脚", "legs", "grow", 8),
+    SlotDef("back-hair", "後ろ髪", "back-hair", "grow", 8),
+    SlotDef("accessory", "小物", None, "paint", 0),
+)
+SLOT_DEFS: dict[str, SlotDef] = {d.id: d for d in SLOT_TABLE}
+NEW_SLOT_DEFAULT_LABEL = "通常"  # default variant label of 目・眉・口
+LEGACY_LEGS_LABEL = "足（旧）"  # the old painted 足 slot when it already has variants
+GROW_REF_WIDTH = 1024  # slot growth values are for a picture this wide
+MOUTH_DOWN = 2.5  # the mouth range grows this many times further downwards (an open mouth)
+# Where a slot's folder goes in the PSD: just above this part. Others go under the front hair.
+SLOT_PART: dict[str, str] = {**{d.id: d.part for d in SLOT_TABLE if d.part}, "face": "head"}
 
 ALPHA_MIN = 8.0 / 255.0  # below this a Ming pixel counts as empty
 FULL_AT = 0.5  # visible share at which a face mask is fully white
@@ -370,10 +399,17 @@ def hand_pixels(run: MingRun) -> np.ndarray:
     return core & (dist <= HAND_COLOR_DIST)
 
 
-def arm_masks(run: MingRun, feather_px: float) -> dict[str, np.ndarray]:
-    """右腕・左腕 masks: the arm layer grown by ``ARM_GROW_PX``, feathered inside;
-    around the hands the Ming alpha as it is. Final weights (use with feather 0)."""
-    key = ("arms", float(feather_px))
+def scaled_px(px: float, width: int) -> int:
+    """A growth given for a ``GROW_REF_WIDTH`` wide picture, at this picture's width."""
+    return int(round(float(px) * width / GROW_REF_WIDTH))
+
+
+def arm_masks(run: MingRun, feather_px: float, grow_px: int | None = None) -> dict[str, np.ndarray]:
+    """右腕・左腕 masks: the arm layer grown by ``grow_px`` (default ``ARM_GROW_PX``
+    scaled to the picture width), feathered inside; around the hands the Ming alpha
+    as it is. Final weights (use with feather 0)."""
+    g = scaled_px(ARM_GROW_PX, run.shape[1]) if grow_px is None else int(grow_px)
+    key = ("arms", float(feather_px), g)
     if key not in run._cache:
         a = _alpha(run, "arms")
         h, w = run.shape
@@ -388,35 +424,185 @@ def arm_masks(run: MingRun, feather_px: float) -> dict[str, np.ndarray]:
             core = (a >= FULL_AT) & side
             if not core.any():
                 continue
-            grown = _dilate(core, ARM_GROW_PX) & side
+            grown = _dilate(core, g) & side
             body = compose.inner_feather(np.where(grown, 255, 0).astype(np.uint8), feather_px)
-            zone = _dilate(hands & side, ARM_GROW_PX + HAND_ZONE_EXTRA) & side
+            zone = _dilate(hands & side, g + HAND_ZONE_EXTRA) & side
             out[slot_id] = np.where(zone, soft, body).astype(np.uint8)
         run._cache[key] = out
     return run._cache[key]
 
 
-def shape_masks(run: MingRun, feather_px: float) -> dict[str, np.ndarray]:
-    """Every Ming-made mask by slot ID (part of each slot's range even with no variants)."""
-    return {**face_masks(run), **arm_masks(run, feather_px)}
-
-
-def range_masks(folder: str | Path, slot_ids: Sequence[str], feather_px: float) -> dict[str, np.ndarray]:
-    """Extra range masks for the project's slots; empty without a current split."""
-    run = load_current(folder)
-    if run is None:
-        return {}
-    masks = shape_masks(run, feather_px)
-    return {s: masks[s] for s in slot_ids if s in masks}
-
-
-def handles(run: MingRun | None, slot_id: str) -> bool:
-    """True when this slot's redraw mask comes from Ming."""
-    if run is None:
+def makes_range(run: MingRun | None, slot_id: str) -> bool:
+    """True when Ming can make this slot's range (no painting needed)."""
+    d = SLOT_DEFS.get(slot_id)
+    if run is None or d is None or d.how == "paint":
         return False
-    if slot_id in FACE_SLOTS:
-        return slot_id in face_masks(run)
-    return slot_id in ARM_SLOTS
+    return not (d.how == "mouth" and mouth_is_empty(run))
+
+
+def _grown_weight(core: np.ndarray, g: int, feather_px: float, down: int = 0) -> np.ndarray:
+    """``core`` grown by ``g`` (and ``down`` more rows downwards), feathered inside by at most ``g``."""
+    grown = _dilate(core, g)
+    for _ in range(max(0, down)):
+        grown[1:, :] |= grown[:-1, :].copy()
+    w = np.where(grown, 255, 0).astype(np.uint8)
+    return compose.inner_feather(w, min(float(feather_px), float(g))) if g > 0 else w
+
+
+def slot_shapes(run: MingRun, base_alpha: np.ndarray, face: Mapping[str, np.ndarray] | None = None
+                ) -> dict[str, np.ndarray]:
+    """形 of every Ming slot: the pixels its part owns (``owners``), bool.
+
+    右腕・左腕 split the arm part; 顔（肌） leaves out the 目・眉・口 ranges ``face``
+    (so a raised brow inside the skin stays the brow's)."""
+    own = owners(run, base_alpha)
+    out: dict[str, np.ndarray] = {}
+    sides = arm_sides(run)
+    face = face or {}
+    for d in SLOT_TABLE:
+        if d.part is None:
+            continue
+        shape = own == PART_INDEX[d.part]
+        if d.how == "arm":
+            shape &= sides[ARM_SLOTS[d.id]]
+        if d.how == "head":
+            for m in face.values():
+                shape &= ~(m > 0)
+        if d.id == "front-hair":  # 目・眉 win over the front hair (also the brow under it)
+            for sid in ("eyes", "eyebrows"):
+                if sid in face:
+                    shape &= ~(face[sid] > 0)
+        out[d.id] = shape
+    # 目・眉: the Ming alpha shape, not the owner (the brow under the front hair stays a brow)
+    if "eyes" in face:
+        out["eyes"] = (face["eyes"] > 0) & ~out["mouth"]
+    if "eyebrows" in face:
+        out["eyebrows"] = (_alpha(run, "eyebrows") >= ALPHA_MIN) & (face["eyebrows"] > 0) \
+            & ~out["eyes"] & ~out["mouth"]
+    if face:
+        top = out["eyes"] | out["eyebrows"]
+        for sid in out:
+            if sid not in ("eyes", "eyebrows"):
+                out[sid] &= ~top  # the shapes never overlap
+    return out
+
+
+def arm_sides(run: MingRun) -> dict[str, np.ndarray]:
+    """``{"right": bool, "left": bool}``: which pixels count as each arm's side."""
+    h, w = run.shape
+    cols = np.arange(w, dtype=np.float64)[None, :] + 0.5
+    cx = body_center_x(run)
+    return {"right": np.broadcast_to(cols < cx, (h, w)), "left": np.broadcast_to(cols >= cx, (h, w))}
+
+
+def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float
+               ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """``(wants, shapes)``: each Ming slot's range weights before other slots are
+    taken into account (uint8), and its 形 (bool). ``grows`` are pixels at this width."""
+    def g(sid: str) -> int:
+        return max(0, int(grows.get(sid, scaled_px(SLOT_DEFS[sid].grow, run.shape[1]))))
+
+    fm = face_masks(run)
+    face: dict[str, np.ndarray] = {}
+    for sid in ("eyes", "eyebrows"):
+        if sid in fm:
+            m = fm[sid]
+            face[sid] = m if g(sid) == 0 else np.maximum(m, _grown_weight(m > 0, g(sid), feather_px))
+    own_shapes = slot_shapes(run, base_alpha)
+    if makes_range(run, "mouth") and own_shapes["mouth"].any():
+        gm = g("mouth")
+        face["mouth"] = _grown_weight(own_shapes["mouth"], gm, feather_px,
+                                      down=int(round(gm * MOUTH_DOWN)) - gm)
+    shapes = slot_shapes(run, base_alpha, face)
+    wants: dict[str, np.ndarray] = dict(face)
+    for d in SLOT_TABLE:
+        if d.id in wants or d.how in ("paint", "eyes", "eyebrows", "mouth"):
+            continue
+        if d.how == "arm":
+            m = arm_masks(run, feather_px, g(d.id)).get(d.id)  # cached per growth
+            if m is not None:
+                wants[d.id] = m
+            continue
+        if not shapes[d.id].any():
+            continue
+        w = _grown_weight(shapes[d.id], g(d.id), feather_px)
+        if d.how == "head":
+            for m in face.values():
+                w[m > 0] = 0
+        if d.id == "front-hair":  # 目・眉 win over the front hair
+            for sid in ("eyes", "eyebrows"):
+                if sid in face:
+                    w[face[sid] > 0] = 0
+        wants[d.id] = w
+    return wants, shapes
+
+
+def _distance(shape: np.ndarray, targets: np.ndarray) -> np.ndarray:
+    """Steps (4-neighbour) from ``shape`` to each ``targets`` pixel; inf elsewhere / never reached."""
+    dist = np.full(shape.shape, np.inf)
+    if not shape.any():
+        return dist
+    cur = shape.copy()
+    dist[cur] = 0
+    d = 0
+    while (targets & ~cur).any():
+        d += 1
+        nxt = _dilate(cur, 1)
+        new = nxt & ~cur
+        if not new.any():
+            break
+        dist[new] = d
+        cur = nxt
+    return dist
+
+
+def resolve_ranges(wants: Mapping[str, np.ndarray], shapes: Mapping[str, np.ndarray],
+                   used: Sequence[str]) -> dict[str, np.ndarray]:
+    """The ranges of the USED Ming slots, which never overlap (design 2.4).
+
+    A slot keeps its own 形; the grown part leaves out every other used slot's 形;
+    a pixel two grown parts both want goes to the slot whose 形 is nearer, a tie to
+    the slot earlier in Ming order (``SLOT_TABLE``)."""
+    ids = [d.id for d in SLOT_TABLE if d.id in used and d.id in wants]
+    if not ids:
+        return {}
+    shape0 = next(iter(wants.values())).shape
+    empty = np.zeros(shape0, dtype=bool)
+    extras: dict[str, np.ndarray] = {}
+    for s in ids:
+        others = empty.copy()
+        for t in ids:
+            if t != s:
+                others |= shapes.get(t, empty)
+        extras[s] = (wants[s] > 0) & ~shapes.get(s, empty) & ~others
+    count = np.zeros(shape0, dtype=np.int32)
+    for e in extras.values():
+        count += e
+    contested = count > 1
+    if contested.any():
+        best = np.full(shape0, np.inf)
+        winner = np.full(shape0, -1, dtype=np.int32)
+        for k, s in enumerate(ids):
+            cand = extras[s] & contested
+            if not cand.any():
+                continue
+            dist = _distance(shapes.get(s, empty), cand)
+            take = cand & (dist < best)  # strictly nearer: on a tie the earlier slot stays
+            best[take] = dist[take]
+            winner[take] = k
+        for k, s in enumerate(ids):
+            extras[s] &= ~contested | (winner == k)
+    return {s: np.where(shapes.get(s, empty) | extras[s], wants[s], 0).astype(np.uint8) for s in ids}
+
+
+def ming_ranges(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float,
+                used: Sequence[str]) -> dict[str, np.ndarray]:
+    """Range weights (uint8) of the used slots Ming makes."""
+    used = [s for s in used if makes_range(run, s)]
+    if not used:
+        return {}
+    wants, shapes = slot_wants(run, base_alpha, grows, feather_px)
+    return resolve_ranges(wants, shapes, used)
 
 
 @dataclass(frozen=True)
@@ -424,33 +610,7 @@ class RedrawMask:
     mask: np.ndarray  # uint8
     source: str  # "ming" (final weights, feather 0) or "painted" (old way, project feather)
     note: str
-
-
-def redraw_mask(run: MingRun | None, slot_id: str, painted: np.ndarray | None, feather_px: float) -> RedrawMask:
-    """The mask a redraw of ``slot_id`` uses.
-
-    - 目・眉・口: the Ming shape (the painted mask is not used).
-    - 口 with an almost empty Ming layer, other slots, or no split: the painted mask.
-    - 右腕・左腕: the grown Ming arm, plus the painted mask (for a new arm position).
-    """
-    if run is not None and slot_id in FACE_SLOTS:
-        masks = face_masks(run)
-        if slot_id in masks:
-            return RedrawMask(masks[slot_id], "ming", "Ming のレイヤーの形をマスクに使いました")
-        if painted is None:
-            raise MingError("口のレイヤーがほぼ空なので、今までどおり口の範囲を塗ってください")
-        return RedrawMask(painted, "painted", "口のレイヤーがほぼ空なので、塗ったマスクを使いました")
-    if run is not None and slot_id in ARM_SLOTS:
-        masks = arm_masks(run, feather_px)
-        if slot_id in masks:
-            m = masks[slot_id]
-            if painted is not None:
-                m = np.maximum(m, compose.inner_feather(painted, feather_px))
-            return RedrawMask(m, "ming", "Ming の腕の形を広げてマスクに使いました"
-                              + ("（塗った範囲も足しました）" if painted is not None else ""))
-    if painted is None:
-        raise MingError("マスクが塗られていません")
-    return RedrawMask(painted, "painted", "")
+    painted: np.ndarray | None = None  # the painted addition of a "ming" mask (kept with the variant)
 
 
 # -- PSD parts -------------------------------------------------------------------
@@ -461,6 +621,13 @@ def owners(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
     where no kept part shows at least ``OWN_MIN`` takes the nearest owner (grown
     step by step); anything still left is -2 ("その他").
     """
+    key = ("owners", hashlib.sha1(np.ascontiguousarray(base_alpha)).hexdigest())
+    if key not in run._cache:
+        run._cache[key] = _owners(run, base_alpha)
+    return run._cache[key].copy()
+
+
+def _owners(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
     c = visible_shares(run)[:len(KEPT)]
     own = c.argmax(axis=0).astype(np.int32)
     seen = base_alpha > 0

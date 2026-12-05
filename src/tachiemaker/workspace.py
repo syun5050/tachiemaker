@@ -292,13 +292,14 @@ class Workspace:
         rm = self.redraw_mask(slot_id, mask)
         kw.setdefault("feather_px", 0 if rm.source == "ming" else None)
         res = parts.run_edit(self.folder, self.project, self.backend, slot_id,
-                             Image.fromarray(rm.mask, "L"), prompt, mask_source=rm.source, **kw)
+                             Image.fromarray(rm.mask, "L"), prompt, mask_source=rm.source,
+                             painted=rm.painted, **kw)
         self.last_mask_note = rm.note
         return res
 
     def redraw_mask(self, slot_id: str, mask: Image.Image | None) -> mingparts.RedrawMask:
         painted = None if mask is None else np.asarray(mask.convert("L"), dtype=np.uint8)
-        return mingparts.redraw_mask(self.ming(), slot_id, painted, self.project.feather_px)
+        return parts.redraw_mask(self.folder, self.project, slot_id, painted)
 
     def import_candidate(self, slot_id: str, image: Image.Image, mask: Image.Image | None,
                          note: str = "", source: dict[str, Any] | None = None) -> parts.JobResult:
@@ -306,7 +307,8 @@ class Workspace:
         rm = self.redraw_mask(slot_id, mask)
         res = parts.import_candidate(
             self.folder, self.project, slot_id, image, Image.fromarray(rm.mask, "L"), note=note,
-            source=source, feather_px=0 if rm.source == "ming" else None, mask_source=rm.source)
+            source=source, feather_px=0 if rm.source == "ming" else None, mask_source=rm.source,
+            painted=rm.painted)
         self.last_mask_note = rm.note
         return res
 
@@ -316,7 +318,8 @@ class Workspace:
         return mingparts.load_current(self.folder)
 
     def ming_handles(self, slot_id: str) -> bool:
-        return mingparts.handles(self.ming(), slot_id)
+        """True when Ming makes this slot's range (painting is optional)."""
+        return parts.ming_makes(self.folder, self.project, self.ming(), slot_id)
 
     def split_parts(self, prompt: str | None = None, seed: int = 42) -> tuple[Image.Image, str]:
         """「パーツに分ける」: 11 Ming layers from the transparent base, stored in ming/.
@@ -356,24 +359,53 @@ class Workspace:
 
     def store_split(self, layers: list[Image.Image], meta: dict[str, Any],
                     sent_base_sha256: str | None = None) -> tuple[Image.Image, str]:
-        """Save 11 Ming layers (Ming order) as the current split and add 目・眉・口."""
+        """Save 11 Ming layers (Ming order) as the current split and set up the slots
+        of ``mingparts.SLOT_TABLE`` (design 1)."""
         run = mingparts.save_run(self.folder, layers, meta,
                                  (self.project.canvas.width, self.project.canvas.height), sent_base_sha256)
         seconds = float(meta.get("seconds") or 0.0)
-        added = []
-        for sid, label in mingparts.NEW_SLOTS:
-            if any(s.id == sid for s in self.project.slots):
-                continue
-            slot = self.project.add_slot(sid, label)
-            slot.variants[0].label = mingparts.NEW_SLOT_DEFAULT_LABEL
-            added.append(label)
-        if added:
-            self.save()
+        added, notes = self.setup_ming_slots()
         mouth = "。口のレイヤーはほぼ空なので、口は今までどおり塗ったマスクを使います" \
             if run.meta.get("mouth_almost_empty") else ""
         msg = (f"パーツに分けました（{seconds:.1f} 秒、{mingparts.LAYER_COUNT} レイヤー、背景は使いません）"
-               + (f"。部位を追加: {'・'.join(added)}" if added else "") + mouth)
+               + (f"。部位を追加: {'・'.join(added)}" if added else "")
+               + "".join(f"。{n}" for n in notes) + mouth)
         return Image.open(run.sheet_path()).convert("RGB"), msg
+
+    def setup_ming_slots(self) -> tuple[list[str], list[str]]:
+        """Make the slot list follow the Ming parts: add missing table slots, keep
+        every slot that has variants, drop the old empty 表情, and put the slots in
+        table order (others after them). Returns ``(added labels, notes)``."""
+        p = self.project
+        has = {s.id: any(v.id != "default" for v in s.variants) for s in p.slots}
+        added: list[str] = []
+        notes: list[str] = []
+        if "face" in has and not has["face"]:
+            p.slots = [s for s in p.slots if s.id != "face"]
+            notes.append("表情は目・眉・口に分かれたので、空の「表情」を外しました")
+        if "legs" in has:
+            legs = p.slot("legs")
+            if has["legs"] and parts.is_legacy_painted(self.folder, p, "legs"):
+                if legs.label == "足" and all(s.label != mingparts.LEGACY_LEGS_LABEL for s in p.slots):
+                    legs.label = mingparts.LEGACY_LEGS_LABEL
+                    notes.append("差分のある「足」は「足（旧）」として塗る方式のまま残しました")
+            elif not has["legs"] and legs.label == "足" and all(s.label != "脚" for s in p.slots):
+                legs.label = "脚"
+        for d in mingparts.SLOT_TABLE:
+            if any(s.id == d.id for s in p.slots):
+                continue
+            try:
+                slot = p.add_slot(d.id, d.label)
+            except ValueError as exc:  # e.g. a custom slot already uses the label
+                notes.append(f"{d.label} を追加できません（{exc}）")
+                continue
+            if d.id in mingparts.FACE_SLOTS:
+                slot.variants[0].label = mingparts.NEW_SLOT_DEFAULT_LABEL
+            added.append(d.label)
+        order = {d.id: i for i, d in enumerate(mingparts.SLOT_TABLE)}
+        p.slots = sorted(p.slots, key=lambda s: order.get(s.id, len(order)))  # stable for the rest
+        self.save()
+        return added, notes
 
     def adopt(self, slot_id: str, variant_id: str, label: str, job_id: str, index: int) -> dict[str, Any]:
         meta = parts.adopt(self.folder, self.project, slot_id, variant_id, label, job_id, index)

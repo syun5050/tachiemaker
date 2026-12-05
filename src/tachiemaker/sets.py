@@ -563,6 +563,9 @@ def build_export_spec(folder: str | Path, project) -> "ExportSpec":
         ]
         slots.append(SlotSpec(s.id, s.label, variants, "default"))
     stack = ming_stack(folder, project, np.asarray(hollow))
+    if stack is not None:  # parts PSD: a slot without variants stays inside its part layer (R2.1)
+        used = set(pt.used_slots(project))
+        slots = [s for s in slots if s.id in used]
     return ExportSpec((base.shape[1], base.shape[0]), hollow, slots, stack)
 
 
@@ -573,12 +576,16 @@ def ming_stack(folder: Path, project, hollow: np.ndarray):
     from . import mingparts as mp
     from .export import StackItem
 
+    from . import parts as pt
+
     run = mp.load_current(folder)
     if run is None:
         return None
-    slot_labels = {s.label for s in project.slots}
+    used = set(pt.used_slots(project))
+    exported = [s for s in project.slots if s.id in used]
+    slot_labels = {s.label for s in exported}
     placed: dict[str, list[str]] = {}
-    for s in project.slots:
+    for s in exported:
         part = mp.SLOT_PART.get(s.id)
         placed.setdefault(part if part in mp.PART_INDEX else "", []).append(s.id)
     stack: list[StackItem] = []
@@ -615,7 +622,8 @@ def build_manifest(folder: Path, project, spec, set_id: str, psd_hash: str, read
     from .export import BASE_LAYER_LABEL
 
     slots = []
-    for s, ss in zip(project.slots, spec.slots):
+    for ss in spec.slots:
+        s = project.slot(ss.id)
         variants = []
         for v in s.variants:
             meta = _variant_meta(folder, s.id, v.id)
