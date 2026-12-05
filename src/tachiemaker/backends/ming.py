@@ -6,6 +6,11 @@ picture (node 49), the prompt (node 57) and the seed (node 26). Keys starting
 with ``_`` (the workflow's comment) are not sent.
 
 Output: SaveImage node 16 gets 11 RGBA layers in Ming order (front hair first).
+
+The same graph also serves the face pass (6 layers, any size: the table's
+``layers`` and ``length`` rows) and a Ming LoRA (node 100 between the model and
+ModelSamplingFlux). Without a LoRA, or with strength 0, node 100 is taken out and
+node 42 reads the model directly, so the graph sent is exactly the checked one.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ from .comfyui import MODEL_INPUTS, SIZE_STEP, ComfyUIBackend, Injection, _choice
 MING_WORKFLOW = "ming_layer_api.json"
 MING_LAYERS = 11
 MING_TIMEOUT_S = 1800.0
+LORA_NODE = "100"  # LoraLoaderModelOnly in ming_layer_api.json
 
 
 def load_ming_workflow(path: str | Path) -> dict[str, Any]:
@@ -77,22 +83,42 @@ class MingLayerClient:
                 node["inputs"]["width"] = w
                 node["inputs"]["height"] = h
 
-    def models(self) -> list[str]:
+    def graph_for(self, lora: str | None = None, strength: float = 1.0) -> dict[str, Any]:
+        """A copy of the workflow with or without the LoRA node.
+
+        ``lora`` empty or ``strength`` 0: node 100 is removed and the nodes that read it
+        read its model input instead, so the graph is the one without any LoRA."""
+        graph = copy.deepcopy(self.graph)
+        if lora and float(strength) != 0.0:
+            self.inj.put(graph, "lora_name", lora)
+            self.inj.put(graph, "strength_model", float(strength))
+            return graph
+        node = graph.pop(LORA_NODE, None)
+        if node is not None:
+            source = node["inputs"]["model"]
+            for other in graph.values():
+                for k, v in other.get("inputs", {}).items():
+                    if v == [LORA_NODE, 0]:
+                        other["inputs"][k] = list(source)
+        return graph
+
+    def models(self, lora: str | None = None, strength: float = 1.0) -> list[str]:
         names = []
-        for node in self.graph.values():
+        for node in self.graph_for(lora, strength).values():
             for field, _ in MODEL_INPUTS.get(node.get("class_type", ""), ()):
                 v = node.get("inputs", {}).get(field)
                 if isinstance(v, str):
                     names.append(v)
         return names
 
-    def preflight(self) -> None:
-        """Every node class and model file must be on the server. Raises BackendError."""
+    def preflight(self, lora: str | None = None, strength: float = 1.0) -> None:
+        """Every node class and model file the graph will use must be on the server.
+        Raises BackendError."""
         info = self.comfy._json("GET", "/object_info")
         if not isinstance(info, dict):
             raise BackendError("ComfyUI の /object_info が読めません")
         problems: list[str] = []
-        for node in self.graph.values():
+        for node in self.graph_for(lora, strength).values():
             cls = node.get("class_type", "")
             if cls not in info:
                 msg = f"ノード {cls} がありません"
@@ -108,29 +134,43 @@ class MingLayerClient:
             raise BackendError("ComfyUI で Ming を使えません: " + "; ".join(problems))
 
     def decompose(self, base: Image.Image, prompt: str, seed: int = 42,
-                  tag: str = "") -> tuple[list[Image.Image], float]:
-        """11 RGBA layers (Ming order) and the seconds the run took (upload to last image).
+                  tag: str = "", *, layers: int = MING_LAYERS, size: tuple[int, int] | None = None,
+                  lora: str | None = None, lora_strength: float = 1.0,
+                  flatten: bool = True) -> tuple[list[Image.Image], float]:
+        """``layers`` RGBA layers (Ming order; 11 for the picture, 6 for the face pass)
+        and the seconds the run took (upload to last image).
         ``tag`` (the base picture's hash) goes into the uploaded file name, so ComfyUI's
-        input folder shows which picture each run used."""
+        input folder shows which picture each run used. ``size`` (multiples of 16) is for
+        the face pass; the default follows the picture. ``flatten`` False sends the RGB
+        under the transparency as it is (ComfyUI's LoadImage drops the alpha anyway)."""
         if int(seed) < 0:
             raise BackendError(f"シードは0以上にしてください（今は {seed}）")
         if not prompt.strip():
             raise BackendError("Ming の指示文が空です")
+        if layers < 1:
+            raise BackendError(f"レイヤー数が変です: {layers}")
         rgba = base.convert("RGBA")
-        flat = Image.new("RGB", rgba.size, (255, 255, 255))  # Ming sees the picture on white
-        flat.paste(rgba, (0, 0), rgba)
+        if flatten:
+            flat = Image.new("RGB", rgba.size, (255, 255, 255))  # Ming sees the picture on white
+            flat.paste(rgba, (0, 0), rgba)
+        else:
+            flat = rgba.convert("RGB")
         t0 = time.monotonic()
         name = self.comfy.upload(flat, f"ming-base-{tag + '-' if tag else ''}{uuid.uuid4().hex[:8]}.png")
-        graph = copy.deepcopy(self.graph)
-        size = self.work_size(*rgba.size)
+        graph = self.graph_for(lora, lora_strength)
+        size = size or self.work_size(*rgba.size)
+        if size[0] % SIZE_STEP or size[1] % SIZE_STEP or min(size) <= 0:
+            raise BackendError(f"Ming の大きさは {SIZE_STEP} の倍数にしてください: {size[0]}x{size[1]}")
         self._set_size(graph, *size)
         self.inj.put(graph, "image", name)
         self.inj.put(graph, "prompt", prompt)
         self.inj.put(graph, "seed", int(seed))
+        self.inj.put(graph, "layers", int(layers))
+        self.inj.put(graph, "length", int(layers))
         images = self.comfy.run(graph, self.inj.output, timeout_s=self.timeout_s)
         seconds = time.monotonic() - t0
-        if len(images) != MING_LAYERS:
-            raise BackendError(f"Ming のレイヤーが {len(images)} 枚でした（{MING_LAYERS} 枚のはず）")
+        if len(images) != layers:
+            raise BackendError(f"Ming のレイヤーが {len(images)} 枚でした（{layers} 枚のはず）")
         for i, im in enumerate(images, start=1):
             if im.size != size:
                 raise BackendError(f"Ming のレイヤー {i} の寸法 {im.size} が送った {size} と違います")

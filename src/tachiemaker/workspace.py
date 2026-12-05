@@ -321,6 +321,15 @@ class Workspace:
         """True when Ming makes this slot's range (painting is optional)."""
         return parts.ming_makes(self.folder, self.project, self.ming(), slot_id)
 
+    def set_ming_options(self, lora: str | None, strength: float, face_pass: bool) -> None:
+        """Settings of "パーツに分ける" (saved in project.yaml, ``ming``)."""
+        cfg = self.project.ming
+        cfg.lora = lora or None
+        cfg.lora_strength = float(strength)
+        cfg.face_pass = bool(face_pass)
+        self.project.ming = type(cfg).model_validate(cfg.model_dump())  # range check before saving
+        self.save()
+
     def split_parts(self, prompt: str | None = None, seed: int = 42) -> tuple[Image.Image, str]:
         """「パーツに分ける」: 11 Ming layers from the transparent base, stored in ming/.
 
@@ -342,34 +351,72 @@ class Workspace:
         base = parts.load_base(self.folder)
         if base[:, :, 3].min() == 255:
             raise parts.PartsError("パーツに分けられません: 先に「背景を透過する」を押して、透過した基準絵を作ってください")
+        cfg = self.project.ming
+        lora = cfg.lora if cfg.lora and cfg.lora_strength != 0 else None
         try:
             client = MingLayerClient(comfy)
             comfy.ping()
-            client.preflight()
+            if lora and lora not in comfy.list_loras():
+                raise BackendError(f"LoRA {lora} が ComfyUI の models/loras にありません")
+            client.preflight(lora, cfg.lora_strength)
         except BackendError as exc:
             raise BackendError(f"パーツに分けられません: {exc}") from exc
         prompt = prompt if prompt and prompt.strip() else mingparts.default_prompt()
         sent_sha = parts.base_rgba_sha(self.folder)
-        layers, seconds = client.decompose(compose.to_image(base), prompt, seed, tag=sent_sha[:12])
-        return self.store_split(layers, {
+        layers, seconds = client.decompose(compose.to_image(base), prompt, seed, tag=sent_sha[:12],
+                                           lora=lora, lora_strength=cfg.lora_strength)
+        meta = {
             "seconds": round(seconds, 1), "prompt": prompt, "seed": int(seed),
             "workflow": client.path.name, "workflow_sha256": client.workflow_sha256,
-            "models": client.models(), "url": comfy.url, "ming_size": list(client.work_size(base.shape[1], base.shape[0])),
-        }, sent_sha)
+            "models": client.models(lora, cfg.lora_strength), "url": comfy.url,
+            "ming_size": list(client.work_size(base.shape[1], base.shape[0])),
+            "lora": lora, "lora_strength": cfg.lora_strength if lora else 0.0,
+        }
+        face, note = None, ""
+        if cfg.face_pass:
+            face, note = self._face_pass(client, layers, base, seed, lora)
+        return self.store_split(layers, meta, sent_sha, face, note)
+
+    def _face_pass(self, client: Any, layers: list[Image.Image], base: np.ndarray, seed: int,
+                   lora: str | None) -> tuple[mingparts.FacePass | None, str]:
+        """The face pass (design 4): the face cut out, enlarged, split again into 6 layers.
+
+        A failure here (ComfyUI stopped, the run removed …) must not throw away the 5 minute
+        first pass: it returns ``(None, reason)`` and the first pass is stored alone."""
+        cfg = self.project.ming
+        canvas = (self.project.canvas.width, self.project.canvas.height)
+        box = mingparts.face_box(mingparts.canvas_layers_of(layers, canvas))
+        if box is None:
+            return None, "顔のパーツが見つからないので、顔パスはしませんでした"
+        x0, y0, x1, y1 = box.as_tuple()
+        crop = compose.to_image(base[y0:y1, x0:x1])
+        size = mingparts.face_work_size(box)
+        try:
+            face_layers, seconds = client.decompose(
+                crop, mingparts.FACE_PROMPT, seed, tag="face", layers=mingparts.FACE_LAYER_COUNT, size=size,
+                lora=lora, lora_strength=cfg.lora_strength, flatten=cfg.face_pass_backdrop == "white")
+        except BackendError as exc:
+            return None, f"顔パスは失敗したので、1 回目の結果だけ保存します（{exc}）"
+        return mingparts.FacePass(box, size, face_layers, seconds, cfg.face_pass_backdrop), ""
 
     def store_split(self, layers: list[Image.Image], meta: dict[str, Any],
-                    sent_base_sha256: str | None = None) -> tuple[Image.Image, str]:
+                    sent_base_sha256: str | None = None, face: "mingparts.FacePass | None" = None,
+                    face_note: str = "") -> tuple[Image.Image, str]:
         """Save 11 Ming layers (Ming order) as the current split and set up the slots
-        of ``mingparts.SLOT_TABLE`` (design 1)."""
+        of ``mingparts.SLOT_TABLE`` (design 1). ``face`` is the face pass, merged in."""
         run = mingparts.save_run(self.folder, layers, meta,
-                                 (self.project.canvas.width, self.project.canvas.height), sent_base_sha256)
+                                 (self.project.canvas.width, self.project.canvas.height), sent_base_sha256, face)
         seconds = float(meta.get("seconds") or 0.0)
         added, notes = self.setup_ming_slots()
         mouth = "。口のレイヤーはほぼ空なので、口は今までどおり塗ったマスクを使います" \
             if run.meta.get("mouth_almost_empty") else ""
+        fp = run.meta.get("face_pass")
+        face_msg = (f"。顔パス: {fp['seconds']} 秒、口 {fp['mouth_pixels']} 画素"
+                    + (f"（顎の肌 {fp['mouth_skin_removed']} 画素を除きました）" if fp.get("mouth_skin_removed") else "")
+                    if fp else (f"。{face_note}" if face_note else ""))
         msg = (f"パーツに分けました（{seconds:.1f} 秒、{mingparts.LAYER_COUNT} レイヤー、背景は使いません）"
                + (f"。部位を追加: {'・'.join(added)}" if added else "")
-               + "".join(f"。{n}" for n in notes) + mouth)
+               + "".join(f"。{n}" for n in notes) + face_msg + mouth)
         return Image.open(run.sheet_path()).convert("RGB"), msg
 
     def setup_ming_slots(self) -> tuple[list[str], list[str]]:

@@ -242,8 +242,12 @@ class StubComfy:
 
     def run(self, graph, output_node, timeout_s=None):
         self.graphs.append((graph, output_node, timeout_s))
+        return self.size_stub(graph)
+
+    def size_stub(self, graph):
         w, h = graph["66"]["inputs"]["width"], graph["66"]["inputs"]["height"]
-        return [Image.new("RGBA", (w, h)) for _ in range(11)]
+        n = graph["75"]["inputs"]["length"]
+        return [Image.new("RGBA", (w, h)) for _ in range(n)]
 
 
 def test_ming_client_puts_values_where_the_table_says():

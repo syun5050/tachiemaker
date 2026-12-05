@@ -187,18 +187,187 @@ class MingRun:
         return self.folder / "sheet.png"
 
 
+# -- face pass (design 4) ---------------------------------------------------------------
+FACE_PARTS: tuple[str, ...] = ("front-hair", "eyes", "eyebrows", "mouth", "head", "background")
+FACE_LAYER_COUNT = len(FACE_PARTS)
+FACE_PROMPT = (  # the instruction that worked best in the GPU test (face-pass/prompt_1.txt)
+    "Decompose this image into 6 layers with the following specifications:\n\n"
+    "Number of layers: 6\n"
+    "Layer 1: Front Hair. All hair in front of the face, including side locks.\n"
+    "Layer 2: Eyes. Both eyes with irises, highlights, pupils and upper eyelids.\n"
+    "Layer 3: Eyebrows. Both eyebrows above the eyes.\n"
+    "Layer 4: Mouth. The mouth and lips.\n"
+    "Layer 5: Face skin (Source Base). Only the skin of the face, ears and neck. No hair.\n"
+    "Layer 6: Background. Plain solid white backdrop.")
+FACE_BOX_GROW = 0.20  # the box is the face parts' bounding box grown by this share on every side
+FACE_LONG_SIDE = 1024  # the crop is enlarged until its long side is about this
+FACE_EDGE_PX = 8  # the second pass fades in over this many pixels from the box edge
+FACE_SKIN_DIST = 40.0  # a 2nd-pass mouth pixel this close (RGB) to the face skin is skin, not mouth
+FACE_MIN_PIXELS = 24  # a 2nd-pass part with fewer solid pixels than this is not used
+# The parts a second pass replaces inside the box. 口 only when the first pass's mouth is almost empty.
+FACE_REPLACED: tuple[str, ...] = ("eyes", "eyebrows", "head")
+
+
+@dataclass(frozen=True)
+class FaceBox:
+    x0: int
+    y0: int
+    x1: int  # exclusive
+    y1: int
+
+    def as_tuple(self) -> tuple[int, int, int, int]:
+        return self.x0, self.y0, self.x1, self.y1
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return self.x1 - self.x0, self.y1 - self.y0
+
+
+@dataclass
+class FacePass:
+    box: FaceBox
+    size: tuple[int, int]  # what the crop was sent at (multiples of 16)
+    layers: list[Image.Image]  # 6 RGBA layers (``FACE_PARTS`` order) as Ming returned them
+    seconds: float = 0.0
+    backdrop: str = "rgb"
+    prompt: str = FACE_PROMPT
+
+
+def canvas_layers_of(layers: Sequence[Image.Image], canvas: tuple[int, int]) -> dict[str, np.ndarray]:
+    """Ming's 11 layers at the canvas size, straight RGBA, by part ID."""
+    w, h = canvas
+    out = {}
+    for part, img in zip(PARTS, layers):
+        resized = img if img.size == (w, h) else img.resize((w, h), Image.Resampling.BILINEAR)
+        out[part.id] = compose.to_rgba(resized)
+    return out
+
+
+def face_box(layers: Mapping[str, np.ndarray]) -> FaceBox | None:
+    """The face box: bounding box of 頭・目・眉・口 (raw alpha >= ``ALPHA_MIN``, also where the
+    front hair covers a brow) grown by ``FACE_BOX_GROW`` on every side, cut at the picture edge."""
+    h, w = next(iter(layers.values())).shape[:2]
+    hit = np.zeros((h, w), bool)
+    for pid in ("head", "eyes", "eyebrows", "mouth"):
+        hit |= layers[pid][:, :, 3].astype(np.float64) / 255.0 >= ALPHA_MIN
+    if not hit.any():
+        return None
+    ys, xs = np.nonzero(hit)
+    bx0, bx1, by0, by1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+    gx, gy = int(round((bx1 - bx0) * FACE_BOX_GROW)), int(round((by1 - by0) * FACE_BOX_GROW))
+    return FaceBox(max(0, bx0 - gx), max(0, by0 - gy), min(w, bx1 + gx), min(h, by1 + gy))
+
+
+def face_work_size(box: FaceBox) -> tuple[int, int]:
+    """The size the crop is sent at: same shape, long side about ``FACE_LONG_SIDE``, multiples of 16."""
+    bw, bh = box.size
+    scale = FACE_LONG_SIDE / max(bw, bh)
+    return (max(16, int(round(bw * scale / 16)) * 16), max(16, int(round(bh * scale / 16)) * 16))
+
+
+def _box_weight(shape: tuple[int, int], box: FaceBox) -> np.ndarray:
+    """1 inside the box, fading over ``FACE_EDGE_PX`` at the box edges; no fade on a side
+    that lies on the picture edge (nothing beyond it to blend with)."""
+    h, w = shape
+    ys = np.arange(h, dtype=np.float64)[:, None] + 0.5
+    xs = np.arange(w, dtype=np.float64)[None, :] + 0.5
+    wt = ((ys > box.y0) & (ys < box.y1) & (xs > box.x0) & (xs < box.x1)).astype(np.float64)
+    big = 1e9
+    dist = np.minimum.reduce([
+        np.broadcast_to(xs - box.x0 if box.x0 > 0 else big, (h, w)),
+        np.broadcast_to(box.x1 - xs if box.x1 < w else big, (h, w)),
+        np.broadcast_to(ys - box.y0 if box.y0 > 0 else big, (h, w)),
+        np.broadcast_to(box.y1 - ys if box.y1 < h else big, (h, w)),
+    ])
+    return wt * np.clip(dist / FACE_EDGE_PX, 0.0, 1.0)
+
+
+def _blend(old: np.ndarray, new: np.ndarray, wt: np.ndarray) -> np.ndarray:
+    """``new`` over ``old`` by weight ``wt`` (alpha mixed; the colour of the stronger side)."""
+    a_old = old[:, :, 3].astype(np.float64) * (1.0 - wt)
+    a_new = new[:, :, 3].astype(np.float64) * wt
+    out = np.where((a_new > a_old)[:, :, None], new, old).copy()
+    out[:, :, 3] = np.rint(np.clip(a_old + a_new, 0, 255)).astype(np.uint8)
+    return out
+
+
+def merge_face_pass(layers: Mapping[str, np.ndarray], face: FacePass
+                    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """The first pass's canvas layers with the face pass merged in (design 4.4).
+
+    Inside the box 目・眉・頭 are the second pass's; 口 too when the first pass's mouth is
+    almost empty (minus the pixels coloured like the face skin: the chin). The front hair
+    is the union of both passes. Outside the box nothing changes. A second-pass part that
+    came back (nearly) empty is not used. Returns ``(layers, record for run.json)``."""
+    h, w = next(iter(layers.values())).shape[:2]
+    bw, bh = face.box.size
+    if len(face.layers) != FACE_LAYER_COUNT:
+        raise MingError(f"顔パスのレイヤーが {len(face.layers)} 枚です（{FACE_LAYER_COUNT} 枚必要）")
+    second: dict[str, np.ndarray] = {}
+    for part_id, img in zip(FACE_PARTS, face.layers):
+        if img.mode != "RGBA":
+            raise MingError(f"顔パスのレイヤー（{part_id}）に透明度がありません（{img.mode}）")
+        arr = compose.to_rgba(img if img.size == (bw, bh) else img.resize((bw, bh), Image.Resampling.BILINEAR))
+        full = np.zeros((h, w, 4), np.uint8)
+        full[face.box.y0:face.box.y1, face.box.x0:face.box.x1] = arr
+        second[part_id] = full
+    wt = _box_weight((h, w), face.box)
+    out = {k: v.copy() for k, v in layers.items()}
+    first_empty = int((visible_shares(MingRun("", Path("."), {}, dict(layers)))[PART_INDEX["mouth"]]
+                       >= FULL_AT).sum()) < MOUTH_MIN_PIXELS
+    replaced: list[str] = []
+    kept: list[str] = []
+    removed = 0
+    skin = second["head"]
+    solid = skin[:, :, 3] >= 0.9 * 255
+    for part_id in (*FACE_REPLACED, "mouth"):
+        new = second[part_id]
+        if part_id == "mouth":
+            if not first_empty:
+                continue
+            if solid.any():
+                skin_rgb = np.median(skin[:, :, :3][solid].astype(np.float64), axis=0)
+                dist = np.sqrt(((new[:, :, :3].astype(np.float64) - skin_rgb) ** 2).sum(axis=2))
+                chin = (new[:, :, 3] > 0) & (dist <= FACE_SKIN_DIST)
+                removed = int((chin & (new[:, :, 3].astype(np.float64) / 255.0 >= ALPHA_MIN)).sum())
+                new = new.copy()
+                new[chin, 3] = 0
+        if int((new[:, :, 3] >= 128).sum()) < FACE_MIN_PIXELS:
+            kept.append(part_id)
+            continue
+        out[part_id] = _blend(layers[part_id], new, wt)
+        replaced.append(part_id)
+    # front hair = the union: alpha the larger of the two, the colour of whichever is stronger
+    fh_old, fh_new = layers["front-hair"], second["front-hair"]
+    a_new = np.rint(fh_new[:, :, 3].astype(np.float64) * wt).astype(np.uint8)
+    fh = np.where((a_new > fh_old[:, :, 3])[:, :, None], fh_new, fh_old).copy()
+    fh[:, :, 3] = np.maximum(fh_old[:, :, 3], a_new)
+    out["front-hair"] = fh
+    return out, {
+        "box": list(face.box.as_tuple()), "size": list(face.size), "backdrop": face.backdrop,
+        "replaced": replaced, "kept": kept, "mouth_first_pass_empty": first_empty,
+        "mouth_skin_removed": removed,
+    }
+
+
 def save_run(
     folder: str | Path,
     layers: Sequence[Image.Image],
     meta: Mapping[str, Any],
     canvas: tuple[int, int],
     sent_base_sha256: str | None = None,
+    face: "FacePass | None" = None,
 ) -> MingRun:
     """Store Ming's 11 layers (Ming order) and make them the current split.
 
     ``sent_base_sha256`` is the base picture that was sent to Ming. When the base
     changed meanwhile (re-imported during the ~5 minute run), nothing is saved:
     the layers belong to the old picture.
+
+    ``face`` is the face pass (design 4): its 6 layers are kept as Ming returned them
+    in ``face/raw/``, the first pass's canvas layers in ``face/pass1/``, and
+    ``canvas/`` (what everything reads) holds the merged result. ``raw/`` is always
+    the first pass as Ming returned it.
 
     Written into a temporary folder first and renamed at the end, then
     ``current.json`` is replaced. An older split stays on disk untouched.
@@ -217,15 +386,23 @@ def save_run(
     root.mkdir(parents=True, exist_ok=True)
     run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 100000:05d}"
     tmp = Path(tempfile.mkdtemp(prefix=f".{run_id}.", dir=root))
-    canvas_layers: dict[str, np.ndarray] = {}
-    counts: dict[str, int] = {}
     for i, (part, img) in enumerate(zip(PARTS, layers), start=1):
         if img.mode != "RGBA":
             raise MingError(f"Ming のレイヤー {i}（{part.label}）に透明度がありません（{img.mode}）")
         _atomic_bytes(tmp / "raw" / f"{i:02d}-{part.id}.png", _png(img))
-        resized = img if img.size == (w, h) else img.resize((w, h), Image.Resampling.BILINEAR)
-        arr = compose.to_rgba(resized)
-        canvas_layers[part.id] = arr
+    canvas_layers = canvas_layers_of(layers, canvas)
+    face_info: dict[str, Any] | None = None
+    if face is not None:
+        for part_id, img in zip(FACE_PARTS, face.layers):
+            _atomic_bytes(tmp / "face" / "raw" / f"{part_id}.png", _png(img))
+            _atomic_bytes(tmp / "face" / "pass1" / f"{part_id}.png",
+                          _png(compose.to_image(canvas_layers[part_id])))
+        _atomic_bytes(tmp / "face" / "box.json",
+                      (json.dumps({"box": list(face.box.as_tuple()), "size": list(face.size)}) + "\n").encode())
+        canvas_layers, face_info = merge_face_pass(canvas_layers, face)
+    counts: dict[str, int] = {}
+    for part in PARTS:
+        arr = canvas_layers[part.id]
         _atomic_bytes(tmp / "canvas" / f"{part.id}.png", _png(compose.to_image(arr)))
         counts[part.id] = int((arr[:, :, 3] >= 128).sum())
     record = dict(meta)
@@ -239,6 +416,10 @@ def save_run(
     run = MingRun(run_id, root / run_id, record, canvas_layers)
     run.fixes = load_fixes(folder, record["base_rgba_sha256"], (h, w))
     record["mouth_almost_empty"] = mouth_is_empty(run)
+    if face_info is not None:
+        face_info["mouth_pixels"] = int((visible_shares(run)[PART_INDEX["mouth"]] >= FULL_AT).sum())
+        face_info["seconds"] = round(float(face.seconds), 1)
+        record["face_pass"] = face_info
     record["alignment_iou"] = alignment_iou(run, compose.to_rgba(Image.open(base_path)))
     _atomic_bytes(tmp / RUN_FILE, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     _atomic_bytes(tmp / "sheet.png", _png(contact_sheet(run, record.get("seconds"))))

@@ -1,7 +1,7 @@
 {
   "_comment": "Ming-Image-0.2 Design-Layer layer decomposition (ComfyUI API format). Standard nodes only.",
   "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ming_image_0.2_design_layer_int8_convrot.safetensors", "weight_dtype": "default"}},
-  "42": {"class_type": "ModelSamplingFlux", "inputs": {"model": ["1", 0], "max_shift": 1.15, "base_shift": 0.5, "width": 832, "height": 1216}},
+  "42": {"class_type": "ModelSamplingFlux", "inputs": {"model": ["100", 0], "max_shift": 1.15, "base_shift": 0.5, "width": 832, "height": 1216}},
   "23": {"class_type": "CLIPLoader", "inputs": {"clip_name": "ming_image_0.2_ling_mini_2.0_layer_w4a8.safetensors", "type": "qwen_image", "device": "default"}},
   "14": {"class_type": "VAELoader", "inputs": {"vae_name": "ming_image_vae_bf16.safetensors"}},
   "49": {"class_type": "LoadImage", "inputs": {"image": "tachiemaker_base_sft4138.png"}},
@@ -17,5 +17,6 @@
   "69": {"class_type": "LatentCutToBatch", "inputs": {"dim": "t", "slice_size": 1, "samples": ["3", 0]}},
   "15": {"class_type": "VAEDecode", "inputs": {"samples": ["69", 0], "vae": ["14", 0]}},
   "75": {"class_type": "ImageFromBatch", "inputs": {"image": ["15", 0], "batch_index": 1, "length": 11}},
-  "16": {"class_type": "SaveImage", "inputs": {"images": ["75", 0], "filename_prefix": "minglayer/run"}}
+  "16": {"class_type": "SaveImage", "inputs": {"images": ["75", 0], "filename_prefix": "minglayer/run"}},
+  "100": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "(Tachiemaker sets this; the node is dropped when no LoRA is used)", "strength_model": 1.0}}
 }

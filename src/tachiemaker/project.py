@@ -66,6 +66,17 @@ class StyleConfig(_Strict):
     base_prompt: str = ""
 
 
+class MingConfig(_Strict):
+    """Settings of "パーツに分ける" (Ming-Image Design-Layer)."""
+
+    lora: str | None = None  # a LoRA of the Ming model (ComfyUI loras list)
+    lora_strength: float = Field(default=0.0, ge=0, le=2)  # 0 = the same graph as without a LoRA
+    face_pass: bool = True  # split the face once more, larger (design 4)
+    # What the face pass sends under the transparency: "rgb" = the picture's RGB as it is
+    # (the alpha is dropped, the better result on the test picture), "white" = on white.
+    face_pass_backdrop: Literal["rgb", "white"] = "rgb"
+
+
 class Variant(_Strict):
     id: str
     label: str
@@ -136,6 +147,7 @@ class Project(_Strict):
     canvas: Canvas
     backend: BackendConfig = Field(default_factory=BackendConfig)
     style: StyleConfig = Field(default_factory=StyleConfig)
+    ming: MingConfig = Field(default_factory=MingConfig)
     feather_px: int = Field(default=4, ge=0, le=64)
     slots: list[Slot] = Field(default_factory=default_slots)
     # Growth of a Ming slot range in pixels on a 1024 px wide picture (slot ID -> px).

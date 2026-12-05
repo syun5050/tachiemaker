@@ -180,6 +180,13 @@ def build_app(ws: Workspace) -> gr.Blocks:
                         ming_prompt = gr.Textbox(value=default_ming_prompt(), label="Ming への指示文（レイヤーの説明）",
                                                  lines=6)
                         ming_seed = gr.Number(value=42, precision=0, minimum=0, label="シード（乱数）")
+                        ming_face = gr.Checkbox(value=ws.project.ming.face_pass,
+                                                label="顔パス（顔を切り出して大きくし、もう一度分ける。目・眉・口が取れやすい。"
+                                                      "時間は 1〜3 分ふえます）")
+                        ming_lora = gr.Dropdown(choices=lora_choices(), value=ws.project.ming.lora or _NO_LORA,
+                                                label="Ming 用 LoRA（パーツ分けだけに使う）", allow_custom_value=True)
+                        ming_lora_strength = gr.Slider(0, 2, value=ws.project.ming.lora_strength, step=0.05,
+                                                       label="Ming 用 LoRA の強さ（0 = LoRA なし）")
                     with gr.Accordion("⚙ 詳細設定（描き直しエンジン・画風 LoRA）", open=False):
                         backend_kind = gr.Radio(["mock", "comfyui"], value=ws.project.backend.kind,
                                                 label="描き直しエンジン（mock = GPUなしの試し用）")
@@ -292,7 +299,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
                                               [base_img, canvas_md, status, pending, btn_replace])
             bg1.change(do_bg, bg1, base_img)
             btn_cut.click(do_cut, bg1, [base_img, status, bg1])
-            btn_backend.click(do_backend, [backend_kind, backend_url], [backend_kind, lora_dd, status])
+            btn_backend.click(do_backend, [backend_kind, backend_url], [backend_kind, lora_dd, status]).then(
+                lambda: gr.update(choices=lora_choices()), None, ming_lora)
             btn_style.click(do_style, [lora_dd, lora_strength], status)
 
             def fix_images():
@@ -458,8 +466,10 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return gr.update(), gr.update(), _msg(e)
 
-            def do_split(text, sd):
+            def do_split(text, sd, face, lora, strength):
                 try:
+                    lora = None if lora in (None, "", _NO_LORA) else lora
+                    ws.set_ming_options(lora, float(strength or 0.0), bool(face))
                     sheet, msg = ws.split_parts(text, int(sd or 0))
                     gr.Info(msg)
                     return sheet, gr.update(choices=slot_choices()), msg
@@ -469,7 +479,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     return gr.update(), gr.update(), msg
 
             slot_added = btn_slot.click(do_add_slot, [new_slot_id, new_slot_label], [slot_dd, status])
-            split_done = btn_split.click(do_split, [ming_prompt, ming_seed], [base_img, slot_dd, status])
+            split_done = btn_split.click(do_split, [ming_prompt, ming_seed, ming_face, ming_lora,
+                                                    ming_lora_strength], [base_img, slot_dd, status])
             split_done.then(do_fix_refresh, None, [fix_view, fix_editor])
             btn_load.click(do_load_base, None, [editor, status])
             btn_run.click(do_run, [slot_dd, editor, prompt, seed, count],
