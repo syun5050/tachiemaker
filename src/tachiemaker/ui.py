@@ -26,6 +26,7 @@ from .compose import OverlapError
 from .parts import PartsError
 from .project import PROJECT_FILE
 from .sets import ExportError
+from . import mingparts
 from .mingparts import default_prompt as default_ming_prompt
 from .workspace import BACKGROUNDS, NeedsConfirm, Workspace, mask_from_editor, on_background
 
@@ -194,6 +195,25 @@ def build_app(ws: Workspace) -> gr.Blocks:
                         btn_style = gr.Button("LoRA を設定", size="sm")
                 with gr.Column(scale=3, elem_classes="tm-right"):
                     base_img = gr.Image(label="基準絵", interactive=False, type="pil", height=620, format="png")
+            with gr.Accordion("🖌 パーツの手直し（パーツ分けの間違いを直す）", open=False):
+                gr.Markdown("左はどの画素がどのパーツになったかの色分けです。間違いを見つけたら、右で塗って"
+                            "パーツを選び「この色の所を ○○ にする」を押します。直した内容は保存され、"
+                            "パーツ分けをやり直しても（同じ基準絵なら）使い続けます。",
+                            elem_classes="tm-hint")
+                gr.HTML(mingparts.overlay_legend())
+                with gr.Row(equal_height=False):
+                    fix_view = gr.Image(label="色分け表示", interactive=False, type="pil", height=520,
+                                        format="png")
+                    fix_editor = gr.ImageEditor(
+                        label="直す所を塗る", type="pil", image_mode="RGBA", canvas_size=size,
+                        brush=gr.Brush(colors=[("#000000", 0.7)], color_mode="fixed", default_size=12),
+                        layers=False, height=520)
+                with gr.Row():
+                    fix_part = gr.Dropdown(choices=[(mingparts.fix_label(p), p) for p in mingparts.FIX_PARTS],
+                                           value=mingparts.FIX_PARTS[0], label="パーツ")
+                    btn_fix = gr.Button(f"この色の所を「{mingparts.fix_label(mingparts.FIX_PARTS[0])}」にする",
+                                        variant="primary")
+                    btn_fix_clear = gr.Button("手直しを全部消す", variant="stop")
 
             def import_message(info) -> str:
                 if info.get("same"):
@@ -266,12 +286,52 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return _msg(e)
 
-            base_file.upload(do_import, [base_file, bg1], [base_img, canvas_md, status, pending, btn_replace])
-            btn_replace.click(do_replace, [pending, bg1], [base_img, canvas_md, status, pending, btn_replace])
+            base_changed = base_file.upload(do_import, [base_file, bg1],
+                                            [base_img, canvas_md, status, pending, btn_replace])
+            base_replaced = btn_replace.click(do_replace, [pending, bg1],
+                                              [base_img, canvas_md, status, pending, btn_replace])
             bg1.change(do_bg, bg1, base_img)
             btn_cut.click(do_cut, bg1, [base_img, status, bg1])
             btn_backend.click(do_backend, [backend_kind, backend_url], [backend_kind, lora_dd, status])
             btn_style.click(do_style, [lora_dd, lora_strength], status)
+
+            def fix_images():
+                """(色分け表示, editor value) or Nones without a split."""
+                if not ws.has_base() or ws.ming() is None:
+                    return None, None
+                view = ws.part_overlay()
+                return view, gr.update(value={"background": view, "layers": [], "composite": None},
+                                       canvas_size=ws.canvas_size())
+
+            def do_fix_refresh():
+                view, ed = fix_images()
+                return view, (ed if ed is not None else gr.update())
+
+            def do_fix(part_id, ed):
+                try:
+                    mask = mask_from_editor(ed, size=ws.canvas_size())
+                    msg = ws.fix_parts(part_id, mask)
+                    view, ed2 = fix_images()
+                    return view, ed2, msg
+                except _EXPECTED as e:
+                    return gr.update(), gr.update(), _msg(e)
+
+            def do_fix_clear():
+                try:
+                    msg = ws.clear_fixes()
+                    view, ed2 = fix_images()
+                    return view, ed2, msg
+                except _EXPECTED as e:
+                    return gr.update(), gr.update(), _msg(e)
+
+            def fix_button_label(part_id):
+                return gr.update(value=f"この色の所を「{mingparts.fix_label(part_id)}」にする")
+
+            base_changed.then(do_fix_refresh, None, [fix_view, fix_editor])
+            base_replaced.then(do_fix_refresh, None, [fix_view, fix_editor])
+            btn_fix.click(do_fix, [fix_part, fix_editor], [fix_view, fix_editor, status])
+            btn_fix_clear.click(do_fix_clear, None, [fix_view, fix_editor, status])
+            fix_part.change(fix_button_label, fix_part, btn_fix)
 
         # ------------------------------------------------------------ パーツ作成
         with gr.Tab("パーツ作成"):
@@ -379,6 +439,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
             slot_added = btn_slot.click(do_add_slot, [new_slot_id, new_slot_label], [slot_dd, status])
             split_done = btn_split.click(do_split, [ming_prompt, ming_seed], [base_img, slot_dd, status])
+            split_done.then(do_fix_refresh, None, [fix_view, fix_editor])
             btn_load.click(do_load_base, None, [editor, status])
             btn_run.click(do_run, [slot_dd, editor, prompt, seed, count],
                           [gallery, job_state, pick_state, picked, status])
@@ -504,6 +565,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
         # R7.2: reopening the page shows what the folder already holds
         app.load(lambda bg: base_or_none(bg), bg1, base_img)
+        app.load(do_fix_refresh, None, [fix_view, fix_editor])
         # Slots added after start (目・眉・口 from パーツに分ける) must be selectable after a page reload.
         app.load(lambda: gr.update(choices=slot_choices()), None, slot_dd)
     return app

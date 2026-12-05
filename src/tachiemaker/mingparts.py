@@ -176,6 +176,8 @@ class MingRun:
     meta: dict[str, Any]
     layers: dict[str, np.ndarray]  # part id -> canvas-size straight RGBA uint8
     _cache: dict[str, Any] = field(default_factory=dict, repr=False)
+    # 手直し (R3.3): fix part id -> bool "this pixel is this part", oldest first (later wins)
+    fixes: dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -235,6 +237,7 @@ def save_run(
                   for i, p in enumerate(PARTS, start=1)],
     })
     run = MingRun(run_id, root / run_id, record, canvas_layers)
+    run.fixes = load_fixes(folder, record["base_rgba_sha256"], (h, w))
     record["mouth_almost_empty"] = mouth_is_empty(run)
     record["alignment_iou"] = alignment_iou(run, compose.to_rgba(Image.open(base_path)))
     _atomic_bytes(tmp / RUN_FILE, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
@@ -265,7 +268,92 @@ def load_current(folder: str | Path) -> MingRun | None:
         if not path.is_file():
             return None
         layers[p.id] = compose.to_rgba(Image.open(path))
-    return MingRun(run_id, rdir, meta, layers)
+    run = MingRun(run_id, rdir, meta, layers)
+    run.fixes = load_fixes(folder, meta["base_rgba_sha256"], run.shape)
+    return run
+
+
+# -- 手直し (fixes, R3.3) -------------------------------------------------------------
+FIX_FILE = "fixes.json"
+FIX_DIR = "fixes"
+# The parts a pixel can be fixed to: the kept parts, with the arm split in two.
+FIX_PARTS: tuple[str, ...] = tuple(
+    x for p in PARTS[:-1] for x in (("right-arm", "left-arm") if p.id == "arms" else (p.id,)))
+
+
+def fix_label(part_id: str) -> str:
+    return SLOT_DEFS[part_id].label if part_id in ARM_SLOTS else PARTS[PART_INDEX[part_id]].label
+
+
+def _fix_kept_index(part_id: str) -> int:
+    return PART_INDEX["arms" if part_id in ARM_SLOTS else part_id]
+
+
+def load_fixes(folder: str | Path, base_sha: str, shape: tuple[int, int]) -> dict[str, np.ndarray]:
+    """The fixes for this base picture, oldest first. Fixes made on another base are not used."""
+    root = Path(folder) / MING_DIR
+    try:
+        rec = json.loads((root / FIX_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rec, dict) or rec.get("base_rgba_sha256") != base_sha:
+        return {}
+    out: dict[str, np.ndarray] = {}
+    for pid in rec.get("order", []):
+        path = root / FIX_DIR / f"{pid}.png"
+        if pid in FIX_PARTS and path.is_file():
+            m = compose.to_mask(Image.open(path)) > 127
+            if m.shape == shape and m.any():
+                out[pid] = m
+    return out
+
+
+def save_fix(folder: str | Path, part_id: str, mask: np.ndarray) -> dict[str, int]:
+    """「この所を ○○ にする」: add ``mask`` (bool) to ``part_id``'s fix and take those
+    pixels out of every other fix. ``part_id`` becomes the latest. Returns pixels per part."""
+    if part_id not in FIX_PARTS:
+        raise MingError(f"手直しできないパーツです: {part_id}")
+    folder = Path(folder)
+    sha = _sha256_file(base_rgba_path(folder))
+    base = compose.to_rgba(Image.open(base_rgba_path(folder)))
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape != base.shape[:2]:
+        raise MingError("手直しの範囲の大きさが基準絵と違います")
+    fixes = load_fixes(folder, sha, mask.shape)
+    for pid in list(fixes):
+        fixes[pid] = fixes[pid] & ~mask
+        if not fixes[pid].any():
+            del fixes[pid]
+    fixes[part_id] = fixes.pop(part_id, np.zeros(mask.shape, bool)) | mask
+    _write_fixes(folder, sha, fixes)
+    return {pid: int(m.sum()) for pid, m in fixes.items()}
+
+
+def clear_fixes(folder: str | Path) -> None:
+    folder = Path(folder)
+    _write_fixes(folder, _sha256_file(base_rgba_path(folder)), {})
+
+
+def _write_fixes(folder: Path, sha: str, fixes: Mapping[str, np.ndarray]) -> None:
+    root = folder / MING_DIR
+    for pid in FIX_PARTS:
+        path = root / FIX_DIR / f"{pid}.png"
+        if pid in fixes:
+            _atomic_bytes(path, _png(Image.fromarray(np.where(fixes[pid], 255, 0).astype(np.uint8), "L")))
+        elif path.is_file():
+            os.remove(path)
+    rec = {"base_rgba_sha256": sha, "order": list(fixes),
+           "pixels": {pid: int(m.sum()) for pid, m in fixes.items()}}
+    _atomic_bytes(root / FIX_FILE, (json.dumps(rec, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def fixed_pixels(run: MingRun | None) -> int:
+    if run is None:
+        return 0
+    total = np.zeros(run.shape, bool)
+    for m in run.fixes.values():
+        total |= m
+    return int(total.sum())
 
 
 # -- shapes ----------------------------------------------------------------------
@@ -475,8 +563,10 @@ def slot_shapes(run: MingRun, base_alpha: np.ndarray, face: Mapping[str, np.ndar
     if "eyes" in face:
         out["eyes"] = (face["eyes"] > 0) & ~out["mouth"]
     if "eyebrows" in face:
-        out["eyebrows"] = (_alpha(run, "eyebrows") >= ALPHA_MIN) & (face["eyebrows"] > 0) \
-            & ~out["eyes"] & ~out["mouth"]
+        core = _alpha(run, "eyebrows") >= ALPHA_MIN
+        for pid, f in run.fixes.items():
+            core[f] = pid == "eyebrows"
+        out["eyebrows"] = core & (face["eyebrows"] > 0) & ~out["eyes"] & ~out["mouth"]
     if face:
         top = out["eyes"] | out["eyebrows"]
         for sid in out:
@@ -571,6 +661,9 @@ def arm_sides(run: MingRun) -> dict[str, np.ndarray]:
         dl = _distance(lc, _dilate(lc, reach))
         near = np.isfinite(dr) | np.isfinite(dl)
         right[near] = dr[near] <= dl[near]
+    for pid, m in run.fixes.items():  # 手直し to 右腕 / 左腕 decides the side too
+        if pid in ARM_SLOTS:
+            right[m] = pid == "right-arm"
     run._cache["arm_sides"] = {"right": right, "left": ~right}
     return run._cache["arm_sides"]
 
@@ -584,9 +677,17 @@ def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], f
 
     fm = face_masks(run)
     face: dict[str, np.ndarray] = {}
+    seen = base_alpha > 0
     for sid in ("eyes", "eyebrows"):
-        if sid in fm:
-            m = fm[sid]
+        m = fm.get(sid)
+        if run.fixes:  # 手直し also moves the alpha-shaped 目・眉
+            m = np.zeros(run.shape, np.uint8) if m is None else m.copy()
+            for pid, f in run.fixes.items():
+                m[f] = 255 if pid == sid else 0
+            m[~seen] = 0
+            if not m.any():
+                m = None
+        if m is not None:
             face[sid] = m if g(sid) == 0 else np.maximum(m, _grown_weight(m > 0, g(sid), feather_px))
     own_shapes = slot_shapes(run, base_alpha)
     if makes_range(run, "mouth") and own_shapes["mouth"].any():
@@ -733,6 +834,8 @@ def _owners(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
             break
         own = grown
         todo = own == -2
+    for pid, m in run.fixes.items():  # 手直し last; a later fix wins; a transparent pixel stays -1
+        own[m & seen] = _fix_kept_index(pid)
     return own
 
 
@@ -761,6 +864,54 @@ def part_layers(run: MingRun, hollow: np.ndarray) -> list[tuple[str, str, np.nda
     if rest.any():  # at the very bottom, so the front hair stays on top
         out.insert(0, ("other", "その他", np.where(rest[:, :, None], hollow, np.uint8(0)).astype(np.uint8)))
     return out
+
+
+# -- 色分け表示 (R3.4) ------------------------------------------------------------------
+PART_COLORS: dict[str, tuple[int, int, int]] = {
+    "front-hair": (230, 25, 75), "eyes": (60, 180, 75), "eyebrows": (255, 225, 25), "mouth": (245, 130, 48),
+    "head": (255, 190, 210), "topwear": (0, 130, 200), "right-arm": (145, 30, 180), "left-arm": (70, 240, 240),
+    "bottomwear": (240, 50, 230), "legs": (128, 128, 0), "back-hair": (0, 0, 128),
+}
+OTHER_COLOR = (128, 128, 128)
+
+
+def owner_map(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
+    """Fix-part index (into ``FIX_PARTS``) of every pixel: arms split, -1 transparent, -2 その他."""
+    own = owners(run, base_alpha)
+    out = np.full(own.shape, -1, dtype=np.int32)
+    out[own == -2] = -2
+    sides = arm_sides(run)
+    for i, pid in enumerate(FIX_PARTS):
+        k = _fix_kept_index(pid)
+        hit = own == k
+        if pid in ARM_SLOTS:
+            hit &= sides[ARM_SLOTS[pid]]
+        out[hit] = i
+    return out
+
+
+def owner_overlay(run: MingRun, base: np.ndarray, share: float = 0.5) -> Image.Image:
+    """The base picture on white with each part's colour laid over it at ``share``."""
+    base = compose.to_rgba(base)
+    a = base[:, :, 3:4].astype(np.float64) / 255.0
+    flat = base[:, :, :3].astype(np.float64) * a + 255.0 * (1.0 - a)
+    own = owner_map(run, base[:, :, 3])
+    color = flat.copy()
+    for i, pid in enumerate(FIX_PARTS):
+        color[own == i] = PART_COLORS[pid]
+    color[own == -2] = OTHER_COLOR
+    shown = own != -1
+    out = np.where(shown[:, :, None], flat * (1.0 - share) + color * share, flat)
+    return Image.fromarray(np.rint(out).astype(np.uint8), "RGB")
+
+
+def overlay_legend() -> str:
+    """HTML legend of ``owner_overlay``'s colours."""
+    items = [f'<span style="display:inline-block;margin:2px 8px 2px 0">'
+             f'<span style="display:inline-block;width:12px;height:12px;border-radius:3px;'
+             f'background:rgb{PART_COLORS[pid]};vertical-align:middle"></span> {fix_label(pid)}</span>'
+             for pid in FIX_PARTS]
+    return "".join(items)
 
 
 # -- sheet -----------------------------------------------------------------------

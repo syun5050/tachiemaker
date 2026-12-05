@@ -407,6 +407,30 @@ class Workspace:
         self.save()
         return added, notes
 
+    # -- 手直し (R3.3, R3.4) ----------------------------------------------------------
+    def _need_split(self) -> mingparts.MingRun:
+        run = self.ming()
+        if run is None:
+            raise parts.PartsError("先に「パーツに分ける」をしてください")
+        return run
+
+    def part_overlay(self) -> Image.Image:
+        """色分け表示: which part every pixel went to (after the fixes)."""
+        return mingparts.owner_overlay(self._need_split(), parts.load_base(self.folder))
+
+    def fix_parts(self, part_id: str, painted: Image.Image) -> str:
+        """「この色の所を ○○ にする」: the painted pixels now belong to ``part_id``."""
+        self._need_split()
+        mask = np.asarray(painted.convert("L")) > 0
+        counts = mingparts.save_fix(self.folder, part_id, mask)
+        return (f"{int(mask.sum())} 画素を「{mingparts.fix_label(part_id)}」にしました"
+                f"（手直し 合計 {sum(counts.values())} 画素）")
+
+    def clear_fixes(self) -> str:
+        self._need_split()
+        mingparts.clear_fixes(self.folder)
+        return "手直しを全部消しました"
+
     def adopt(self, slot_id: str, variant_id: str, label: str, job_id: str, index: int) -> dict[str, Any]:
         meta = parts.adopt(self.folder, self.project, slot_id, variant_id, label, job_id, index)
         return meta

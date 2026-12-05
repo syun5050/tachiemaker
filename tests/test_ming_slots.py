@@ -238,3 +238,112 @@ def test_psd_has_right_and_left_arm_layers(tmp_path):
     assert psd[names.index("右腕")].is_group() and not psd[names.index("左腕")].is_group()
     assert len(names) == len(set(names))
     assert names.index("左腕") < names.index("上着") < names.index("頭")
+
+
+# -- task 5: fixes and the colour view -------------------------------------------------------
+def _box(y0, y1, x0, x1) -> np.ndarray:
+    m = np.zeros((H, W), bool)
+    m[y0:y1, x0:x1] = True
+    return m
+
+
+def test_fix_changes_owners_ranges_and_psd(tmp_path):
+    from psd_tools import PSDImage
+
+    ws = make_ws(tmp_path, mouth=True)
+    k_legs, k_skirt = mingparts.PART_INDEX["legs"], mingparts.PART_INDEX["bottomwear"]
+    base = parts.load_base(tmp_path)
+    assert (mingparts.owners(ws.ming(), base[:, :, 3])[88:92, 40:56] == k_legs).all()
+    msg = ws.fix_parts("bottomwear", Image.fromarray(np.where(_box(86, 92, 38, 58), 255, 0).astype(np.uint8)))
+    assert "スカート" in msg
+    own = mingparts.owners(ws.ming(), base[:, :, 3])
+    assert (own[86:92, 38:58] == k_skirt).all()
+    _use(ws, "bottomwear")
+    assert parts.slot_ranges(tmp_path, ws.project)["bottomwear"][86:92, 38:58].all()
+    _use(ws, "legs")
+    r = parts.slot_ranges(tmp_path, ws.project)
+    assert not r["legs"][86:92, 38:58].any()
+    assert ws.run_check().ok
+    psd = PSDImage.open(ws.export().set_dir / "character.psd")
+    assert [l.name for l in psd].count("脚") == 1
+
+
+def test_fix_survives_a_new_split_but_not_another_base(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    ws.fix_parts("head", Image.fromarray(np.where(_box(8, 12, 30, 40), 255, 0).astype(np.uint8)))
+    ws.store_split([Image.fromarray(a, "RGBA") for a in ming_layers(True)], {"seconds": 2.0})  # split again
+    run = ws.ming()
+    assert "head" in run.fixes and mingparts.fixed_pixels(run) == 40
+    sha = parts.base_rgba_sha(tmp_path)
+    assert mingparts.load_fixes(tmp_path, sha, (H, W)) and not mingparts.load_fixes(tmp_path, "0" * 64, (H, W))
+    b = base_from(ming_layers(True))
+    b[:, :, :3] = 255 - b[:, :, :3]
+    Image.fromarray(b, "RGBA").save(tmp_path / "b.png")
+    ws.import_base(tmp_path / "b.png", replace=True)  # ming/ (with the fixes) is put away
+    ws.store_split([Image.fromarray(a, "RGBA") for a in ming_layers(True)], {})
+    assert ws.ming().fixes == {}
+
+
+def test_later_fix_wins_and_transparent_pixels_stay_empty(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    ws.fix_parts("topwear", Image.fromarray(np.where(_box(50, 60, 30, 40), 255, 0).astype(np.uint8)))
+    ws.fix_parts("legs", Image.fromarray(np.where(_box(55, 60, 30, 40) | _box(0, 3, 0, 3), 255, 0)
+                                         .astype(np.uint8)))
+    base = parts.load_base(tmp_path)
+    own = mingparts.owners(ws.ming(), base[:, :, 3])
+    assert (own[55:60, 30:40] == mingparts.PART_INDEX["legs"]).all()
+    assert (own[50:55, 30:40] == mingparts.PART_INDEX["topwear"]).all()
+    assert base[1, 1, 3] == 0 and own[1, 1] == -1
+    ws.clear_fixes()
+    assert ws.ming().fixes == {}
+
+
+def test_fix_moves_an_eye_pixel_and_sets_an_arm_side(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    ws.fix_parts("head", Image.fromarray(np.where(_box(26, 31, 38, 41), 255, 0).astype(np.uint8)))
+    ws.fix_parts("left-arm", Image.fromarray(np.where(_box(60, 62, 20, 28), 255, 0).astype(np.uint8)))
+    _use(ws, "eyes")
+    r = parts.slot_ranges(tmp_path, ws.project)
+    assert not r["eyes"][26:31, 38:41].any() and r["eyes"][26:31, 41:44].all()
+    assert mingparts.arm_sides(ws.ming())["left"][60:62, 20:28].all()
+
+
+def test_colour_view_marks_every_part(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    view = np.asarray(ws.part_overlay())
+    assert view.shape == (H, W, 3)
+    base = parts.load_base(tmp_path)
+    assert tuple(view[1, 1]) == (255, 255, 255)  # transparent: white, no colour
+    own = mingparts.owner_map(ws.ming(), base[:, :, 3])
+    assert set(np.unique(own)) >= {mingparts.FIX_PARTS.index(p) for p in ("front-hair", "legs", "right-arm",
+                                                                          "left-arm")}
+    assert "後ろ髪" in mingparts.overlay_legend()
+    with pytest.raises(ValueError, match="パーツに分ける"):
+        make_ws(tmp_path / "n", split=False).part_overlay()
+
+
+def _fn(app, name):
+    return next(f.fn for f in app.fns.values() if f.name == name)
+
+
+def _stroke(box: np.ndarray) -> dict:
+    layer = np.zeros((H, W, 4), np.uint8)
+    layer[box, 3] = 180
+    return {"background": None, "layers": [Image.fromarray(layer, "RGBA")], "composite": None}
+
+
+def test_screen_fix_brush_on_a_mock_split(tmp_path):
+    pytest.importorskip("gradio")
+    from tachiemaker import ui
+
+    ws = make_ws(tmp_path, mouth=True)
+    app = ui.build_app(ws)
+    view, ed = _fn(app, "do_fix_refresh")()
+    assert view.size == (W, H) and ed["value"]["background"] is not None
+    new_view, _, msg = _fn(app, "do_fix")("bottomwear", _stroke(_box(86, 92, 38, 58)))
+    assert "「スカート」にしました" in msg
+    assert np.asarray(new_view)[88, 45].tolist() != np.asarray(view)[88, 45].tolist()
+    assert (tmp_path / "ming" / "fixes" / "bottomwear.png").is_file()
+    assert "スカート" in _fn(app, "fix_button_label")("bottomwear")["value"]
+    _, _, msg = _fn(app, "do_fix_clear")()
+    assert "消しました" in msg and ws.ming().fixes == {}
