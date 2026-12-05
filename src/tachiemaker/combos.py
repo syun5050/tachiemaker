@@ -560,4 +560,8 @@ def check_project(folder, project) -> ProjectCheck:
         items.append(CheckItem("パーツ分け（Ming）", exact,
                                f"{len(pieces)} 枚に分けて重ねると土台と一致{mouth}" if exact
                                else "パーツを重ねても土台と一致しません"))
+        items.append(CheckItem("パーツの手直し", True, f"{mp.fixed_pixels(ming)} 画素"))
+        fp = ming.meta.get("face_pass")
+        items.append(CheckItem("顔パス", True,
+                               f"あり（口 {fp.get('mouth_pixels', 0)} 画素）" if isinstance(fp, dict) else "なし"))
     return ProjectCheck(items, n, overlaps)

@@ -407,6 +407,49 @@ class Workspace:
         self.save()
         return added, notes
 
+    # -- 範囲の表示と広さ (R1.3, R4.1) ------------------------------------------------------
+    def is_used(self, slot_id: str) -> bool:
+        return slot_id in parts.used_slots(self.project)
+
+    def slot_grow(self, slot_id: str) -> int | None:
+        """The 「範囲の広さ」 of a Ming slot (px on a 1024 px wide picture), None for painted slots."""
+        if not self.ming_handles(slot_id):
+            return None
+        return int(self.project.slot_grow_px.get(slot_id, mingparts.SLOT_DEFS[slot_id].grow))
+
+    def set_slot_grow(self, slot_id: str, px: int) -> None:
+        if not self.ming_handles(slot_id):
+            raise parts.PartsError("この部位は塗って範囲を作るので、広さは変えられません")
+        grow = dict(self.project.slot_grow_px)
+        grow[slot_id] = int(px)
+        self.project.slot_grow_px = grow  # validated on save
+        self.save()
+
+    def range_view(self, slot_id: str) -> tuple[Image.Image, str]:
+        """The base picture with ``slot_id``'s range (as a redraw would use it now) in red."""
+        base = parts.load_base(self.folder)
+        shown = np.asarray(on_background(compose.to_image(base), "白"), dtype=np.float64)
+        if not self.ming_handles(slot_id):
+            r = parts.slot_ranges(self.folder, self.project)[slot_id]
+            note = ("この部位は範囲を塗って作ります（「塗り足す」で塗ってください）" if not r.any()
+                    else "この部位の範囲（今までの差分で塗った所）")
+            w = r.astype(np.float64)
+        else:
+            weights = parts.ming_weights(self.folder, self.project, self.ming(), base,
+                                         parts.used_slots(self.project, slot_id))
+            m = weights.get(slot_id)
+            add = parts.painted_additions(self.folder, self.project, slot_id)
+            w = np.zeros(base.shape[:2]) if m is None else m.astype(np.float64) / 255.0
+            for a in add:
+                w = np.maximum(w, (a > 0).astype(np.float64))
+            n = int((w > 0).sum())
+            note = (f"Ming のパーツから作った範囲: {n} 画素" + ("（塗り足しを含む）" if add else "")
+                    if n else "Ming のパーツが空なので、範囲を塗ってください")
+        red = np.array([255.0, 0.0, 0.0])
+        a = (w * 0.55)[:, :, None]
+        out = shown * (1.0 - a) + red * a
+        return Image.fromarray(np.rint(out).astype(np.uint8), "RGB"), note
+
     # -- 手直し (R3.3, R3.4) ----------------------------------------------------------
     def _need_split(self) -> mingparts.MingRun:
         run = self.ming()

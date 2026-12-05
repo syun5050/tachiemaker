@@ -125,7 +125,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
     size = (ws.project.canvas.width, ws.project.canvas.height)
 
     def slot_choices() -> list[tuple[str, str]]:
-        return [(f"{s.label}（{s.id}）", s.id) for s in ws.project.slots]
+        return [(f"{'● ' if ws.is_used(s.id) else ''}{s.label}（{s.id}）", s.id) for s in ws.project.slots]
 
     def variant_choices(slot_id: str | None) -> list[tuple[str, str]]:
         if not slot_id:
@@ -329,27 +329,34 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
             base_changed.then(do_fix_refresh, None, [fix_view, fix_editor])
             base_replaced.then(do_fix_refresh, None, [fix_view, fix_editor])
-            btn_fix.click(do_fix, [fix_part, fix_editor], [fix_view, fix_editor, status])
-            btn_fix_clear.click(do_fix_clear, None, [fix_view, fix_editor, status])
+            fixed = btn_fix.click(do_fix, [fix_part, fix_editor], [fix_view, fix_editor, status])
+            fix_cleared = btn_fix_clear.click(do_fix_clear, None, [fix_view, fix_editor, status])
             fix_part.change(fix_button_label, fix_part, btn_fix)
 
         # ------------------------------------------------------------ パーツ作成
         with gr.Tab("パーツ作成"):
             with _two_columns():
                 with gr.Column(scale=3, elem_classes="tm-right"):
-                    gr.Markdown("**① 部位を選ぶ → ② 赤い筆で描き直す範囲を塗る → ③ 指示文を書いて描き直す**　"
-                                "腕を上げるときは、元の腕と新しい腕の位置を両方塗ります。"
-                                "「パーツに分ける」をした後は、目・眉・口は塗らなくても Ming の形で描き直します"
-                                "（腕は Ming の形を少し広げ、塗った範囲も足します）。", elem_classes="tm-hint")
-                    editor = gr.ImageEditor(
-                        label="描き直す範囲（赤で塗る）", type="pil", image_mode="RGBA", canvas_size=size,
-                        brush=gr.Brush(colors=[("#ff0000", 0.6)], color_mode="fixed", default_size=24),
-                        layers=False, height=620,
-                    )
+                    gr.Markdown("**① 部位を選ぶ → ② 範囲を確かめる → ③ 指示文を書いて描き直す**　"
+                                "「パーツに分ける」をした後は、部位を選ぶと Ming のパーツから作った範囲が赤で出ます"
+                                "（塗らなくて描き直せます）。足りない所は「塗り足す」で塗ります。"
+                                "分けていないときや小物は、「塗り足す」で描き直す範囲を塗ります"
+                                "（腕を上げるときは、元の腕と新しい腕の位置を両方）。", elem_classes="tm-hint")
+                    range_img = gr.Image(label="範囲（赤）", interactive=False, type="pil", height=560,
+                                         format="png")
+                    with gr.Accordion("✏ 塗り足す（自分で範囲を塗る）", open=False) as paint_box:
+                        btn_load = gr.Button("🖼 基準絵をエディタに読み込む")
+                        editor = gr.ImageEditor(
+                            label="描き直す範囲（赤で塗る）", type="pil", image_mode="RGBA", canvas_size=size,
+                            brush=gr.Brush(colors=[("#ff0000", 0.6)], color_mode="fixed", default_size=24),
+                            layers=False, height=620,
+                        )
                 with gr.Column(scale=2, elem_classes="tm-left"):
                     slot_dd = gr.Dropdown(choices=slot_choices(), value=ws.project.slots[0].id,
-                                          label="部位（スロット）")
-                    btn_load = gr.Button("🖼 基準絵をエディタに読み込む")
+                                          label="部位（スロット）　● = 差分あり")
+                    first_grow = ws.slot_grow(ws.project.slots[0].id) if ws.has_base() else None
+                    grow_slider = gr.Slider(0, 64, step=1, value=first_grow or 0, visible=first_grow is not None,
+                                            label="範囲の広さ（画素、1024 幅の絵での値）")
                     prompt = gr.Textbox(label="指示文", placeholder="例: 右腕を上げる / 笑顔にする", lines=2)
                     with gr.Row():
                         count = gr.Number(value=3, precision=0, minimum=1, maximum=16, label="候補の枚数")
@@ -409,6 +416,30 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return gr.update(), gr.update(), gr.update(), gr.update(), _msg(e)
 
+            def do_slot_select(slot_id):
+                """Choosing a slot shows its range at once (no load button needed)."""
+                if not slot_id or not ws.has_base():
+                    return None, gr.update(visible=False), gr.update(), ""
+                try:
+                    img, note = ws.range_view(slot_id)
+                    grow = ws.slot_grow(slot_id)
+                    return (img, gr.update(value=grow or 0, visible=grow is not None),
+                            gr.update(open=grow is None), note)
+                except _EXPECTED as e:
+                    return None, gr.update(visible=False), gr.update(), _msg(e)
+
+            def do_grow(slot_id, px):
+                try:
+                    ws.set_slot_grow(slot_id, int(px or 0))
+                    img, note = ws.range_view(slot_id)
+                    return img, f"範囲の広さを {int(px or 0)} にしました。{note}"
+                except _EXPECTED as e:
+                    return gr.update(), _msg(e)
+
+            def do_slot_marks(slot_id):
+                ids = [s.id for s in ws.project.slots]
+                return gr.update(choices=slot_choices(), value=slot_id if slot_id in ids else ids[0])
+
             def do_pick(evt: gr.SelectData):
                 return evt.index, f"選んだ候補: {evt.index + 1} 枚目"
 
@@ -446,6 +477,12 @@ def build_app(ws: Workspace) -> gr.Blocks:
             gallery.select(do_pick, None, [pick_state, picked])
             adopted = btn_adopt.click(do_adopt, [slot_dd, variant_id, variant_label, job_state, pick_state],
                                       [overlap_img, overlap_txt, status])
+            select_outputs = [range_img, grow_slider, paint_box, status]
+            slot_dd.change(do_slot_select, slot_dd, select_outputs)
+            grow_slider.release(do_grow, [slot_dd, grow_slider], [range_img, status])
+            adopted.then(do_slot_marks, slot_dd, slot_dd)
+            slot_added.then(do_slot_select, slot_dd, select_outputs)
+            split_done.then(do_slot_marks, slot_dd, slot_dd).then(do_slot_select, slot_dd, select_outputs)
 
         # ------------------------------------------------------------ 組み合わせ
         with gr.Tab("組み合わせ") as combo_tab:
@@ -567,7 +604,12 @@ def build_app(ws: Workspace) -> gr.Blocks:
         app.load(lambda bg: base_or_none(bg), bg1, base_img)
         app.load(do_fix_refresh, None, [fix_view, fix_editor])
         # Slots added after start (目・眉・口 from パーツに分ける) must be selectable after a page reload.
-        app.load(lambda: gr.update(choices=slot_choices()), None, slot_dd)
+        for ev in (base_changed, base_replaced):  # the old ranges belong to the old picture
+            ev.then(do_slot_marks, slot_dd, slot_dd).then(do_slot_select, slot_dd, select_outputs)
+        for ev in (fixed, fix_cleared):  # ranges follow the fixes (the fix message stays)
+            ev.then(lambda sid: do_slot_select(sid)[0], slot_dd, range_img)
+        app.load(lambda: gr.update(choices=slot_choices()), None, slot_dd).then(
+            do_slot_select, slot_dd, select_outputs)
     return app
 
 

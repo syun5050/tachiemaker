@@ -260,8 +260,16 @@ def load_current(folder: str | Path) -> MingRun | None:
         meta = json.loads((rdir / RUN_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if meta.get("base_rgba_sha256") != _sha256_file(base_path):
+    sha = _sha256_file(base_path)
+    if meta.get("base_rgba_sha256") != sha:
         return None  # built on another base picture: ignore it (old behaviour)
+    fix_file = folder / MING_DIR / FIX_FILE
+    fix_stamp = (fix_file.stat().st_mtime_ns, fix_file.stat().st_size) if fix_file.is_file() else None
+    run_stat = (rdir / RUN_FILE).stat()
+    key = (str(rdir.resolve()), sha, fix_stamp, run_stat.st_mtime_ns, run_stat.st_size)
+    hit = _RUN_CACHE.get(key)
+    if hit is not None:
+        return hit
     layers = {}
     for p in PARTS:
         path = rdir / "canvas" / f"{p.id}.png"
@@ -269,8 +277,15 @@ def load_current(folder: str | Path) -> MingRun | None:
             return None
         layers[p.id] = compose.to_rgba(Image.open(path))
     run = MingRun(run_id, rdir, meta, layers)
-    run.fixes = load_fixes(folder, meta["base_rgba_sha256"], run.shape)
+    run.fixes = load_fixes(folder, sha, run.shape)
+    _RUN_CACHE.clear()  # shortcut: keeps only the last split; enough for one open project
+    _RUN_CACHE[key] = run
     return run
+
+
+# The last loaded split (the screen asks for it on every click; the 11 PNGs are slow).
+# Keyed by run folder, base picture SHA-256 and the fixes file, so any change reloads it.
+_RUN_CACHE: dict[tuple[Any, ...], MingRun] = {}
 
 
 # -- 手直し (fixes, R3.3) -------------------------------------------------------------

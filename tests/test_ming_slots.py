@@ -347,3 +347,37 @@ def test_screen_fix_brush_on_a_mock_split(tmp_path):
     assert "スカート" in _fn(app, "fix_button_label")("bottomwear")["value"]
     _, _, msg = _fn(app, "do_fix_clear")()
     assert "消しました" in msg and ws.ming().fixes == {}
+
+
+# -- task 6: the パーツ作成 tab ---------------------------------------------------------------
+def test_screen_select_range_redraw_adopt_export_on_a_mock_split(tmp_path):
+    pytest.importorskip("gradio")
+    from tachiemaker import ui
+
+    ws = make_ws(tmp_path, mouth=True)
+    app = ui.build_app(ws)
+    img, slider, box, note = _fn(app, "do_slot_select")("topwear")
+    red = np.asarray(img)
+    assert red[60, 40, 0] > red[60, 40, 2] + 80  # 上着 (dark blue) shows in red at once
+    assert red[100, 45].tolist() == [250, 220, 200]  # 脚 is not in the range
+    assert slider["visible"] is True and slider["value"] == 8 and box["open"] is False
+    assert "画素" in note
+    img2, msg = _fn(app, "do_grow")("topwear", 64)
+    assert ws.project.slot_grow_px["topwear"] == 64 and "64" in msg
+    assert not np.array_equal(np.asarray(img2), red)  # wider
+    assert np.asarray(img2)[60, 28].tolist() != red[60, 28].tolist()  # just left of 上着 (x 30)
+    _, slider, box, _ = _fn(app, "do_slot_select")("accessory")
+    assert slider["visible"] is False and box["open"] is True  # painted slot: the paint box opens
+    empty = {"background": None, "layers": [], "composite": None}
+    shown, job, _, _, msg = _fn(app, "do_run")("topwear", empty, "赤い上着", 0, 2)
+    assert len(shown) == 2 and "候補を 2 枚" in msg
+    _, _, msg = _fn(app, "do_adopt")("topwear", "red", "赤", job, 1)
+    assert "採用しました" in msg
+    choices = _fn(app, "do_slot_marks")("topwear")["choices"]
+    assert ("● 上着（topwear）", "topwear") in choices and ("前髪（front-hair）", "front-hair") in choices
+    rows, msg = _fn(app, "do_check")()
+    names = {r[0]: r for r in rows}
+    assert names["パーツの手直し"][2] == "0 画素" and names["顔パス"][2] == "なし"
+    assert "合格" in msg and "不合格" not in msg
+    folder, files, _, msg = _fn(app, "do_export")()
+    assert folder and "書き出しました" in msg
