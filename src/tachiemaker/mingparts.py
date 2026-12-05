@@ -109,7 +109,8 @@ LEGACY_LEGS_LABEL = "足（旧）"  # the old painted 足 slot when it already h
 GROW_REF_WIDTH = 1024  # slot growth values are for a picture this wide
 MOUTH_DOWN = 2.5  # the mouth range grows this many times further downwards (an open mouth)
 # Where a slot's folder goes in the PSD: just above this part. Others go under the front hair.
-SLOT_PART: dict[str, str] = {**{d.id: d.part for d in SLOT_TABLE if d.part}, "face": "head"}
+SLOT_PART: dict[str, str] = {**{d.id: d.id if d.how == "arm" else d.part for d in SLOT_TABLE if d.part},
+                             "face": "head"}  # the arms sit on their own arm layer (part_layers)
 
 ALPHA_MIN = 8.0 / 255.0  # below this a Ming pixel counts as empty
 FULL_AT = 0.5  # visible share at which a face mask is fully white
@@ -412,10 +413,7 @@ def arm_masks(run: MingRun, feather_px: float, grow_px: int | None = None) -> di
     key = ("arms", float(feather_px), g)
     if key not in run._cache:
         a = _alpha(run, "arms")
-        h, w = run.shape
-        cx = body_center_x(run)
-        cols = np.arange(w, dtype=np.float64)[None, :] + 0.5
-        sides = {"right": np.broadcast_to(cols < cx, (h, w)), "left": np.broadcast_to(cols >= cx, (h, w))}
+        sides = arm_sides(run)  # the arm pieces, or the body centre line
         hands = hand_pixels(run)
         soft = np.where(a >= ALPHA_MIN, np.rint(a * 255.0), 0.0).astype(np.uint8)
         out: dict[str, np.ndarray] = {}
@@ -487,12 +485,94 @@ def slot_shapes(run: MingRun, base_alpha: np.ndarray, face: Mapping[str, np.ndar
     return out
 
 
+def _components(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """4-neighbour connected pieces of a bool mask: ``(labels, count)``, labels 0..count-1, -1 off.
+
+    numpy only: every pixel takes the smallest index among its neighbours, with
+    pointer jumping so long thin arms do not need one step per pixel."""
+    h, w = mask.shape
+    big = h * w
+    lab = np.where(mask, np.arange(big).reshape(h, w), big)
+    while True:
+        old = lab
+        m = lab.copy()
+        m[1:, :] = np.minimum(m[1:, :], lab[:-1, :])
+        m[:-1, :] = np.minimum(m[:-1, :], lab[1:, :])
+        m[:, 1:] = np.minimum(m[:, 1:], lab[:, :-1])
+        m[:, :-1] = np.minimum(m[:, :-1], lab[:, 1:])
+        m = np.where(mask, m, big)
+        flat = np.append(m.ravel(), big)
+        for _ in range(4):  # pointer jumping
+            m = np.where(mask, flat[m], big)
+            flat = np.append(m.ravel(), big)
+        lab = m
+        if np.array_equal(lab, old):
+            break
+    roots = np.unique(lab[mask])
+    out = np.full((h, w), -1, dtype=np.int32)
+    out[mask] = np.searchsorted(roots, lab[mask])
+    return out, len(roots)
+
+
+ARM_SECOND_MIN = 0.15  # the second arm piece must be at least this share of the first
+
+
+def split_arms(run: MingRun) -> tuple[np.ndarray, np.ndarray] | None:
+    """``(right_core, left_core)`` from the arm pieces, or None (use the body centre line).
+
+    The arm part (visible share >= 0.5) is cut into 4-neighbour pieces. The two
+    biggest are the arms (right arm = left side of the picture); smaller pieces join
+    the nearer one. One piece only (arms crossed in front), or a second piece under
+    ``ARM_SECOND_MIN`` of the first, gives None."""
+    if "split_arms" not in run._cache:
+        arm = visible_shares(run)[PART_INDEX["arms"]] >= 0.5
+        res = None
+        if arm.any():
+            lab, n = _components(arm)
+            sizes = np.bincount(lab[arm], minlength=n)
+            order = np.argsort(-sizes, kind="stable")
+            if n >= 2 and sizes[order[1]] >= ARM_SECOND_MIN * sizes[order[0]]:
+                ys, xs = np.nonzero(arm)
+                cy = np.bincount(lab[arm], weights=ys, minlength=n) / sizes
+                cxs = np.bincount(lab[arm], weights=xs, minlength=n) / sizes
+                a, b = order[0], order[1]
+                if cxs[a] > cxs[b]:
+                    a, b = b, a  # a = right arm (left in the picture)
+                right = np.zeros(arm.shape, bool)
+                left = np.zeros(arm.shape, bool)
+                for k in range(n):
+                    da = (cy[k] - cy[a]) ** 2 + (cxs[k] - cxs[a]) ** 2
+                    db = (cy[k] - cy[b]) ** 2 + (cxs[k] - cxs[b]) ** 2
+                    (right if da <= db else left)[lab == k] = True
+                res = (right, left)
+        run._cache["split_arms"] = res
+    return run._cache["split_arms"]
+
+
 def arm_sides(run: MingRun) -> dict[str, np.ndarray]:
-    """``{"right": bool, "left": bool}``: which pixels count as each arm's side."""
+    """``{"right": bool, "left": bool}``: which pixels count as each arm's side.
+
+    With two arm pieces (``split_arms``): near the arms, the nearer piece; further
+    away, the column between them. Otherwise the body centre line."""
+    if "arm_sides" in run._cache:
+        return run._cache["arm_sides"]
     h, w = run.shape
     cols = np.arange(w, dtype=np.float64)[None, :] + 0.5
-    cx = body_center_x(run)
-    return {"right": np.broadcast_to(cols < cx, (h, w)), "left": np.broadcast_to(cols >= cx, (h, w))}
+    pieces = split_arms(run)
+    if pieces is None:
+        cx = body_center_x(run)
+        right = np.broadcast_to(cols < cx, (h, w)).copy()
+    else:
+        rc, lc = pieces
+        cx = (np.nonzero(rc)[1].max() + 1 + np.nonzero(lc)[1].min()) / 2.0
+        right = np.broadcast_to(cols < cx, (h, w)).copy()
+        reach = scaled_px(ARM_GROW_PX * 4, w) + HAND_ZONE_EXTRA + 2  # beyond any arm growth
+        dr = _distance(rc, _dilate(rc, reach))
+        dl = _distance(lc, _dilate(lc, reach))
+        near = np.isfinite(dr) | np.isfinite(dl)
+        right[near] = dr[near] <= dl[near]
+    run._cache["arm_sides"] = {"right": right, "left": ~right}
+    return run._cache["arm_sides"]
 
 
 def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float
@@ -665,9 +745,18 @@ def part_layers(run: MingRun, hollow: np.ndarray) -> list[tuple[str, str, np.nda
     hollow = compose.to_rgba(hollow)
     own = owners(run, hollow[:, :, 3])
     out: list[tuple[str, str, np.ndarray]] = []
+
+    def cut(where: np.ndarray) -> np.ndarray:
+        return np.where(where[:, :, None], hollow, np.uint8(0)).astype(np.uint8)
+
     for k in reversed(range(len(KEPT))):
         p = KEPT[k]
-        out.append((p.id, p.label, np.where((own == k)[:, :, None], hollow, np.uint8(0)).astype(np.uint8)))
+        if p.id == "arms":  # one layer per arm (KEPT stays 10: the split comes after owners)
+            sides = arm_sides(run)
+            for sid in ("left-arm", "right-arm"):
+                out.append((sid, SLOT_DEFS[sid].label, cut((own == k) & sides[ARM_SLOTS[sid]])))
+            continue
+        out.append((p.id, p.label, cut(own == k)))
     rest = own == -2
     if rest.any():  # at the very bottom, so the front hair stays on top
         out.insert(0, ("other", "その他", np.where(rest[:, :, None], hollow, np.uint8(0)).astype(np.uint8)))

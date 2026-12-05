@@ -587,7 +587,8 @@ def ming_stack(folder: Path, project, hollow: np.ndarray):
     placed: dict[str, list[str]] = {}
     for s in exported:
         part = mp.SLOT_PART.get(s.id)
-        placed.setdefault(part if part in mp.PART_INDEX else "", []).append(s.id)
+        known = part in mp.PART_INDEX or part in mp.ARM_SLOTS  # 右腕・左腕 are layers of their own
+        placed.setdefault(part if known else "", []).append(s.id)
     stack: list[StackItem] = []
     for part_id, label, img in mp.part_layers(run, hollow):  # bottom to top
         if part_id == "front-hair":  # slots with no part (小物 …) go just under the front hair

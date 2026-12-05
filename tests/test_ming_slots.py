@@ -184,3 +184,57 @@ def test_saved_variant_files_are_not_rewritten_when_a_range_shrinks(tmp_path):
     _use(ws, "bottomwear")
     ws.export()
     assert {n: (vdir / n).read_bytes() for n in before} == before
+
+
+# -- task 4: left and right arm -------------------------------------------------------
+def _run_with_arms(*rects, size=(64, 96)) -> mingparts.MingRun:
+    h, w = size
+    layers = {p.id: np.zeros((h, w, 4), np.uint8) for p in mingparts.PARTS}
+    layers["head"][4:20, 26:38] = (250, 220, 200, 255)
+    for y0, y1, x0, x1 in rects:
+        layers["arms"][y0:y1, x0:x1] = (20, 20, 90, 255)
+    return mingparts.MingRun("t", None, {}, layers)  # type: ignore[arg-type]
+
+
+def test_two_arm_pieces_are_right_and_left():
+    run = _run_with_arms((20, 60, 4, 10), (30, 50, 50, 56))
+    right, left = mingparts.split_arms(run)
+    assert right[30, 6] and not right[35, 52] and left[35, 52] and not (right & left).any()
+    sides = mingparts.arm_sides(run)
+    assert sides["right"][40, 8] and sides["left"][40, 54]
+
+
+def test_one_arm_piece_falls_back_to_the_centre_line():
+    run = _run_with_arms((20, 60, 4, 10), (30, 50, 50, 56), (30, 34, 10, 50))  # arms joined in front
+    assert mingparts.split_arms(run) is None
+    sides = mingparts.arm_sides(run)
+    cx = mingparts.body_center_x(run)
+    assert sides["right"][32, int(cx) - 2] and sides["left"][32, int(cx) + 2]
+
+
+def test_a_tiny_second_piece_also_falls_back():
+    run = _run_with_arms((10, 60, 4, 14), (30, 32, 50, 52))  # 4 px vs 500 px: under 15 %
+    assert mingparts.split_arms(run) is None
+
+
+def test_small_pieces_join_the_nearer_arm():
+    run = _run_with_arms((20, 60, 4, 10), (20, 60, 50, 56), (62, 64, 52, 54), (62, 64, 6, 8))
+    right, left = mingparts.split_arms(run)
+    assert left[63, 53] and right[63, 7]
+
+
+def test_psd_has_right_and_left_arm_layers(tmp_path):
+    from psd_tools import PSDImage
+
+    ws = make_ws(tmp_path, mouth=True)
+    _use(ws, "eyes")
+    psd = PSDImage.open(ws.export().set_dir / "character.psd")
+    names = [l.name for l in psd]
+    assert "右腕" in names and "左腕" in names and "腕" not in names
+    assert not psd[names.index("右腕")].is_group()
+    _use(ws, "right-arm")  # now 右腕 is a folder; what is left of the arm part is 右腕（固定） or nothing
+    psd = PSDImage.open(ws.export().set_dir / "character.psd")
+    names = [l.name for l in psd]
+    assert psd[names.index("右腕")].is_group() and not psd[names.index("左腕")].is_group()
+    assert len(names) == len(set(names))
+    assert names.index("左腕") < names.index("上着") < names.index("頭")
