@@ -92,7 +92,10 @@ def test_preflight_checks_the_lora_file_only_when_used():
 def test_project_settings_and_old_yaml(tmp_path):
     ws = Workspace.create(tmp_path, "p", W, H)
     m = ws.project.ming
-    assert (m.lora, m.lora_strength, m.face_pass, m.face_pass_backdrop) == (None, 0.0, True, "rgb")
+    assert (m.lora, m.lora_strength, m.face_pass, m.face_pass_backdrop) == (None, 0.0, None, "rgb")
+    assert ws.face_pass_on() is False  # unset: the preset decides (bf16-10: off)
+    ws.project.ming.preset = "int8-11"
+    assert ws.face_pass_on() is True  # int8-11: on, as before
     ws.set_ming_options(LORA, 0.5, False)
     again = Workspace.open(tmp_path).project.ming
     assert (again.lora, again.lora_strength, again.face_pass) == (LORA, 0.5, False)
@@ -103,7 +106,7 @@ def test_project_settings_and_old_yaml(tmp_path):
     data = yaml.safe_load((tmp_path / "project.yaml").read_text("utf-8"))
     data.pop("ming")
     (tmp_path / "project.yaml").write_text(yaml.safe_dump(data), "utf-8")
-    assert Workspace.open(tmp_path).project.ming.face_pass is True  # an old project.yaml opens
+    assert Workspace.open(tmp_path).project.ming.face_pass is None  # an old project.yaml opens (preset default)
 
 
 # -- task 7: the face pass, pure functions -----------------------------------------------

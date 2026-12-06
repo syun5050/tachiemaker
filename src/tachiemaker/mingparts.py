@@ -1,14 +1,15 @@
-"""Parts from Ming-Image 0.2 Design-Layer (11 layers), stored in the project.
+"""Parts from Ming-Image 0.2 Design-Layer (10 or 11 layers, ``PRESETS``), stored in the project.
 
 Ming decides only the SHAPES. Every colour in the PSD still comes from the base
 picture, so the old guarantee holds: outside a mask the result equals the base
 byte for byte.
 
-Ming's layer order is top to bottom (layer 1 = front hair, 11 = background).
-The background layer is kept on disk but not used.
+Ming's layer order is top to bottom (layer 1 = the front-most part, the last =
+background); each preset has its own (``Preset.order``, kept in run.json as
+``preset``). The background layer is kept on disk but not used.
 
 What the shapes are used for:
-- Slots: ``SLOT_TABLE`` lists one slot per part (arms split in two). A USED slot
+- Slots: ``slot_table`` lists one slot per part of the preset (arms split in two). A USED slot
   (with a variant) gets its range from its part's shape, grown a little; grown
   pixels never enter another used slot's shape, and two grown parts split a
   contested pixel by distance (``resolve_ranges``). Unused slots have no range.
@@ -18,9 +19,11 @@ What the shapes are used for:
 - 右腕・左腕: the arm layer, split at the body centre and grown a little, so a
   redraw does not clip the arm. Around the hands and fingers the Ming alpha
   itself is the weight (not grown, not feathered).
-- PSD: the base picture with the slot ranges cut out is divided between the 10
-  parts (each pixel goes to the part that shows most there), back hair at the
-  bottom and front hair on top.
+- PSD: the base picture with the slot ranges cut out is divided between the
+  parts (each pixel goes to the part that shows most there; small islands go to the
+  part around them; every visible pixel has a part, there is no 「その他」), back hair
+  at the bottom and front hair on top. ``layout_layers`` then merges the fixed layers
+  (パーツのまとめ方: シンプル / 細かく).
 
 Folder:  ming/current.json  ->  ming/<run_id>/
            run.json  raw/NN-<part>.png (as Ming returned it)
@@ -47,7 +50,6 @@ from . import compose
 MING_DIR = "ming"
 CURRENT_FILE = "current.json"
 RUN_FILE = "run.json"
-LAYER_COUNT = 11
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,9 @@ class Part:
     description: str  # generic description for the default prompt
 
 
-# Ming order: top to bottom (layer 1 first).
+# Every part any preset knows. The arrays (visible_shares, owners) use THIS order; each
+# preset has its own Ming order (``Preset.parts``). A part a run does not have is empty.
+# The first 10 are the old 11-layer parts in their old order, so old indices stay the same.
 PARTS: tuple[Part, ...] = (
     Part("front-hair", "前髪", "Front Hair", "The bangs and front hair over the forehead and around the face."),
     Part("eyes", "目", "Eyes", "Both eyes with irises, highlights, pupils and upper eyelids."),
@@ -70,10 +74,78 @@ PARTS: tuple[Part, ...] = (
     Part("bottomwear", "スカート", "Bottomwear", "The skirt or trousers."),
     Part("legs", "脚", "Legs and Footwear (Both)", "Both legs and the shoes."),
     Part("back-hair", "後ろ髪", "Back Hair", "The hair behind the head and body."),
+    Part("clothes", "服", "Clothing and Legs", "All clothing, legs and shoes."),  # 10 レイヤー版の L8
+    Part("ornament", "飾り", "Accessories", "Hair ornaments, ribbons and collars."),  # 10 レイヤー版の L1
     Part("background", "背景", "Background", "Plain solid white backdrop."),
 )
 KEPT: tuple[Part, ...] = PARTS[:-1]  # the background layer is dropped
 PART_INDEX = {p.id: i for i, p in enumerate(PARTS)}
+PART_BY_ID = {p.id: p for p in PARTS}
+
+
+@dataclass(frozen=True)
+class Preset:
+    """One Ming setup: the model's workflow, its layers in Ming order and the default LoRA."""
+
+    id: str
+    workflow: str  # bundled workflow file (backends/workflows)
+    order: tuple[str, ...]  # part ids, Ming order (layer 1 = front-most), background last
+    lora: str | None  # used when the project sets no Ming LoRA of its own
+    lora_strength: float
+    prompt: str  # "" = default_prompt() made from the parts (int8-11)
+    flatten: bool  # True: sent on white; False: the picture's RGB as it is (as in the BF16 test)
+    face_pass: bool  # default of ming.face_pass (the face pass, design 4) with this preset
+    note: str  # shown next to 「パーツに分ける」
+
+    @property
+    def parts(self) -> tuple[Part, ...]:
+        return tuple(PART_BY_ID[p] for p in self.order)
+
+    @property
+    def layer_count(self) -> int:
+        return len(self.order)
+
+
+# The 10-layer instruction of the BF16 test (lora-test v3 run_v3.py P10: the LoRA author's
+# bundled workflow text, word for word).
+BF16_PROMPT = (
+    "Decompose this image into 10 layers with the following specifications:\nNumber of layers: 10\n"
+    "Layer 1: Hair ribbons/ornaments, choker, halo, and foreground accessories only, without hair strands.\n"
+    "Layer 2: Front Hair and side locks above the collar only, without any shirt, collar, or clothing.\n"
+    "Layer 3: Eyebrows positioned cleanly above the eyes.\n"
+    "Layer 4: Both eyes including irises, pupils, sclera, highlights, and eyelashes.\n"
+    "Layer 5: The character's mouth and expression.\n"
+    "Layer 6: Head (Source Base): complete solid face skin and outline without eyes, eyebrows, or mouth, "
+    "fully filled with smooth skin color and no transparent holes or cutouts.\n"
+    "Layer 7: Both arms, sleeves, and hands reconstructed completely underneath any overlapping hair strands, "
+    "with no hair attached.\n"
+    "Layer 8: Main torso clothing, topwear, skirt/shorts, and both complete legs with socks and shoes/footwear "
+    "reconstructed cleanly underneath foreground hair and arms.\n"
+    "Layer 9: Back hair only, positioned behind the head, torso, arms, and legs, without sleeves or legs.\n"
+    "Layer 10: The remaining background (transparent canvas).")
+PRESETS: dict[str, Preset] = {
+    "bf16-10": Preset(
+        "bf16-10", "ming_layer_bf16_api.json",
+        ("ornament", "front-hair", "eyebrows", "eyes", "mouth", "head", "arms", "clothes", "back-hair",
+         "background"),
+        "ming_tachie_lora_comfyui.safetensors", 1.0, BF16_PROMPT, False,
+        # 顔パスの既定はオフ: on both test pictures the 6-layer face pass made the BF16 face worse (the
+        # face skin went to 後ろ髪 and 目・眉 were swapped on one; a straight box edge on the other)
+        False,
+        "BF16 版 + Tachie LoRA（10 レイヤー）。VRAM 約 23 GB、1 回 約 8 分半かかります"),
+    "int8-11": Preset(
+        "int8-11", "ming_layer_api.json",
+        ("front-hair", "eyes", "eyebrows", "mouth", "head", "topwear", "arms", "bottomwear", "legs",
+         "back-hair", "background"),
+        None, 0.0, "", True, True,
+        "int8 版（11 レイヤー）。1 回 約 4 分です"),
+}
+DEFAULT_PRESET = "bf16-10"
+OLD_PRESET = "int8-11"  # a split saved before presets existed
+
+
+def preset_of(preset_id: str | None) -> Preset:
+    return PRESETS.get(preset_id or OLD_PRESET, PRESETS[OLD_PRESET])
 
 FACE_SLOTS: dict[str, str] = {"eyes": "eyes", "eyebrows": "eyebrows", "mouth": "mouth"}
 ARM_SLOTS: dict[str, str] = {"right-arm": "right", "left-arm": "left"}  # right arm = left side of the picture
@@ -98,12 +170,21 @@ SLOT_TABLE: tuple[SlotDef, ...] = (
     SlotDef("topwear", "上着", "topwear", "grow", 8),
     SlotDef("right-arm", "右腕", "arms", "arm", 12),
     SlotDef("left-arm", "左腕", "arms", "arm", 12),
+    SlotDef("clothes", "服", "clothes", "grow", 8),
     SlotDef("bottomwear", "スカート", "bottomwear", "grow", 8),
     SlotDef("legs", "脚", "legs", "grow", 8),
     SlotDef("back-hair", "後ろ髪", "back-hair", "grow", 8),
     SlotDef("accessory", "小物", None, "paint", 0),
 )
 SLOT_DEFS: dict[str, SlotDef] = {d.id: d for d in SLOT_TABLE}
+
+
+def slot_table(preset_id: str | None) -> tuple[SlotDef, ...]:
+    """The slots 「パーツに分ける」 sets up for this preset: those whose part it has (and 小物)."""
+    order = preset_of(preset_id).order
+    return tuple(d for d in SLOT_TABLE if d.part is None or d.part in order)
+
+
 NEW_SLOT_DEFAULT_LABEL = "通常"  # default variant label of 目・眉・口
 LEGACY_LEGS_LABEL = "足（旧）"  # the old painted 足 slot when it already has variants
 GROW_REF_WIDTH = 1024  # slot growth values are for a picture this wide
@@ -127,18 +208,43 @@ OWN_MIN = 0.1  # a pixel needs this visible share to belong to a part directly
 ARM_GROW_PX = 12
 HAND_COLOR_DIST = 48.0  # RGB distance from the face skin that counts as a hand
 HAND_ZONE_EXTRA = 2
+# -- 点々の掃除（どの絵にも同じ決まり。面積は幅 GROW_REF_WIDTH の絵での値で、幅の 2 乗に比例して増減） --
+SPECK_ALPHA = 8  # 土台で透明度がこれ以下（0〜255）の画素は、見えないゴミなので透明にする
+SPECK_ISLAND_PX = 64  # 土台で本体から離れた島（8 連結）がこれより小さいと、透明にする
+MOTTLE_ISLAND_PX = 150  # パーツの島（4 連結）がこれより小さいと、いちばん長く接するとなりのパーツに付け替える
+MOTTLE_ROUNDS = 3  # 付け替えで新しい小島ができることがあるので、変化がなくなるまで最大この回数くり返す
+MOTTLE_KEEP: tuple[str, ...] = ("eyes", "eyebrows", "mouth")  # 小さいのが普通なので、島を付け替えないパーツ
+SMALL_PART_SHARE = 0.01  # 「細かく」: キャラ全体のこの割合より小さい固定パーツは、となりのパーツにまとめる
+LAYOUTS: tuple[str, ...] = ("simple", "detailed")  # パーツのまとめ方: シンプル / 細かく
+BODY_ID, BODY_LABEL = "body", "体"  # 「シンプル」で腕より下の固定パーツをまとめた 1 枚
+# PSD の並び（下から）。腕のフォルダより下か上かだけが見た目に効く（固定パーツどうしは重ならない）。
+BELOW_ARMS: tuple[str, ...] = ("back-hair", "legs", "bottomwear", "clothes", "topwear")
+ABOVE_ARMS: tuple[str, ...] = ("head", "mouth", "eyebrows", "eyes", "ornament", "front-hair")
+# 「シンプル」で「頭」にまとめる、腕より上の固定パーツ（飾り: 10 レイヤー版の L1 は髪飾りなど顔まわり）
+INTO_HEAD: tuple[str, ...] = ("ornament",)
+
+
+def scaled_area(px: float, width: int) -> int:
+    """An area given for a ``GROW_REF_WIDTH`` wide picture, at this picture's width (at least 1)."""
+    return max(1, int(round(float(px) * (width / GROW_REF_WIDTH) ** 2)))
 
 
 class MingError(ValueError):
     pass
 
 
-def default_prompt(descriptions: Mapping[str, str] | None = None) -> str:
-    """The Ming prompt: 11 layers in Ming order. ``descriptions`` overrides per part."""
+def default_prompt(descriptions: Mapping[str, str] | None = None, preset_id: str | None = None) -> str:
+    """The Ming prompt of a preset. int8-11: 11 layers in Ming order made from the parts
+    (``descriptions`` overrides per part). A preset with its own text returns that text
+    (empty while the text is missing)."""
+    preset = preset_of(preset_id or OLD_PRESET)
+    if preset.id != OLD_PRESET:
+        return preset.prompt
     descriptions = descriptions or {}
-    lines = [f"Decompose this image into {LAYER_COUNT} layers with the following specifications:", "",
-             f"Number of layers: {LAYER_COUNT}"]
-    for i, p in enumerate(PARTS, start=1):
+    n = preset.layer_count
+    lines = [f"Decompose this image into {n} layers with the following specifications:", "",
+             f"Number of layers: {n}"]
+    for i, p in enumerate(preset.parts, start=1):
         lines.append(f"Layer {i}: {p.ming_name}. {descriptions.get(p.id, p.description)}")
     return "\n".join(lines)
 
@@ -179,15 +285,28 @@ class MingRun:
     run_id: str
     folder: Path  # ming/<run_id>
     meta: dict[str, Any]
-    layers: dict[str, np.ndarray]  # part id -> canvas-size straight RGBA uint8
+    layers: dict[str, np.ndarray]  # part id -> canvas-size straight RGBA uint8 (every part of PARTS)
     _cache: dict[str, Any] = field(default_factory=dict, repr=False)
     # 手直し (R3.3): fix part id -> bool "this pixel is this part", oldest first (later wins)
     fixes: dict[str, np.ndarray] = field(default_factory=dict)
     swapped: bool = False  # 目 and 眉 were exchanged on load (the saved files are not changed)
+    preset: str = OLD_PRESET  # which Ming setup made the layers (their Ming order)
+
+    def __post_init__(self) -> None:
+        if self.layers:  # a part this preset does not have is an empty layer
+            h, w = next(iter(self.layers.values())).shape[:2]
+            for p in PARTS:
+                if p.id not in self.layers:
+                    self.layers[p.id] = np.zeros((h, w, 4), np.uint8)
 
     @property
     def shape(self) -> tuple[int, int]:
         return next(iter(self.layers.values())).shape[:2]
+
+    @property
+    def order(self) -> tuple[str, ...]:
+        """The parts of this run in Ming order (front-most first)."""
+        return preset_of(self.preset).order
 
     def sheet_path(self) -> Path:
         return self.folder / "sheet.png"
@@ -239,11 +358,12 @@ class FacePass:
     prompt: str = FACE_PROMPT
 
 
-def canvas_layers_of(layers: Sequence[Image.Image], canvas: tuple[int, int]) -> dict[str, np.ndarray]:
-    """Ming's 11 layers at the canvas size, straight RGBA, by part ID."""
+def canvas_layers_of(layers: Sequence[Image.Image], canvas: tuple[int, int],
+                     preset_id: str | None = None) -> dict[str, np.ndarray]:
+    """Ming's layers (the preset's Ming order) at the canvas size, straight RGBA, by part ID."""
     w, h = canvas
     out = {}
-    for part, img in zip(PARTS, layers):
+    for part, img in zip(preset_of(preset_id).parts, layers):
         resized = img if img.size == (w, h) else img.resize((w, h), Image.Resampling.BILINEAR)
         out[part.id] = compose.to_rgba(resized)
     return out
@@ -297,7 +417,7 @@ def _blend(old: np.ndarray, new: np.ndarray, wt: np.ndarray) -> np.ndarray:
     return out
 
 
-def merge_face_pass(layers: Mapping[str, np.ndarray], face: FacePass
+def merge_face_pass(layers: Mapping[str, np.ndarray], face: FacePass, preset_id: str | None = None
                     ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """The first pass's canvas layers with the face pass merged in (design 4.4).
 
@@ -319,8 +439,8 @@ def merge_face_pass(layers: Mapping[str, np.ndarray], face: FacePass
         second[part_id] = full
     wt = _box_weight((h, w), face.box)
     out = {k: v.copy() for k, v in layers.items()}
-    first_empty = int((visible_shares(MingRun("", Path("."), {}, dict(layers)))[PART_INDEX["mouth"]]
-                       >= FULL_AT).sum()) < MOUTH_MIN_PIXELS
+    first_empty = int((visible_shares(MingRun("", Path("."), {}, dict(layers), preset=preset_id or OLD_PRESET))
+                       [PART_INDEX["mouth"]] >= FULL_AT).sum()) < MOUTH_MIN_PIXELS
     replaced: list[str] = []
     kept: list[str] = []
     removed = 0
@@ -364,7 +484,8 @@ def save_run(
     sent_base_sha256: str | None = None,
     face: "FacePass | None" = None,
 ) -> MingRun:
-    """Store Ming's 11 layers (Ming order) and make them the current split.
+    """Store Ming's layers (the preset's Ming order, ``meta["preset"]``, default the old
+    11-layer one) and make them the current split.
 
     ``sent_base_sha256`` is the base picture that was sent to Ming. When the base
     changed meanwhile (re-imported during the ~5 minute run), nothing is saved:
@@ -379,8 +500,9 @@ def save_run(
     ``current.json`` is replaced. An older split stays on disk untouched.
     """
     folder = Path(folder)
-    if len(layers) != LAYER_COUNT:
-        raise MingError(f"Ming のレイヤーが {len(layers)} 枚です（{LAYER_COUNT} 枚必要）")
+    preset = preset_of(meta.get("preset"))
+    if len(layers) != preset.layer_count:
+        raise MingError(f"Ming のレイヤーが {len(layers)} 枚です（{preset.layer_count} 枚必要）")
     base_path = base_rgba_path(folder)
     if not base_path.is_file():
         raise MingError("基準絵がありません")
@@ -392,11 +514,11 @@ def save_run(
     root.mkdir(parents=True, exist_ok=True)
     run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 100000:05d}"
     tmp = Path(tempfile.mkdtemp(prefix=f".{run_id}.", dir=root))
-    for i, (part, img) in enumerate(zip(PARTS, layers), start=1):
+    for i, (part, img) in enumerate(zip(preset.parts, layers), start=1):
         if img.mode != "RGBA":
             raise MingError(f"Ming のレイヤー {i}（{part.label}）に透明度がありません（{img.mode}）")
         _atomic_bytes(tmp / "raw" / f"{i:02d}-{part.id}.png", _png(img))
-    canvas_layers = canvas_layers_of(layers, canvas)
+    canvas_layers = canvas_layers_of(layers, canvas, preset.id)
     face_info: dict[str, Any] | None = None
     if face is not None:
         for part_id, img in zip(FACE_PARTS, face.layers):
@@ -405,21 +527,21 @@ def save_run(
                           _png(compose.to_image(canvas_layers[part_id])))
         _atomic_bytes(tmp / "face" / "box.json",
                       (json.dumps({"box": list(face.box.as_tuple()), "size": list(face.size)}) + "\n").encode())
-        canvas_layers, face_info = merge_face_pass(canvas_layers, face)
+        canvas_layers, face_info = merge_face_pass(canvas_layers, face, preset.id)
     counts: dict[str, int] = {}
-    for part in PARTS:
+    for part in preset.parts:
         arr = canvas_layers[part.id]
         _atomic_bytes(tmp / "canvas" / f"{part.id}.png", _png(compose.to_image(arr)))
         counts[part.id] = int((arr[:, :, 3] >= 128).sum())
     record = dict(meta)
     record.update({
         "run_id": run_id, "canvas": [w, h], "ming_size": list(layers[0].size),
-        "base_rgba_sha256": sent_base_sha256 or _sha256_file(base_path),
+        "base_rgba_sha256": sent_base_sha256 or _sha256_file(base_path), "preset": preset.id,
         "parts": [{"index": i, "id": p.id, "label": p.label, "ming_name": p.ming_name,
                    "used": p.id != "background", "opaque_pixels": counts[p.id]}
-                  for i, p in enumerate(PARTS, start=1)],
+                  for i, p in enumerate(preset.parts, start=1)],
     })
-    run = MingRun(run_id, root / run_id, record, canvas_layers)
+    run = MingRun(run_id, root / run_id, record, canvas_layers, preset=preset.id)
     run.fixes = load_fixes(folder, record["base_rgba_sha256"], (h, w))
     record["mouth_almost_empty"] = mouth_is_empty(run)
     if face_info is not None:
@@ -489,7 +611,8 @@ def load_current(folder: str | Path, swap: str = "auto") -> MingRun | None:
     if hit is not None:
         return hit
     layers = {}
-    for p in PARTS:
+    preset = preset_of(meta.get("preset"))
+    for p in preset.parts:
         path = rdir / "canvas" / f"{p.id}.png"
         if not path.is_file():
             return None
@@ -497,7 +620,7 @@ def load_current(folder: str | Path, swap: str = "auto") -> MingRun | None:
     swapped = swap == "on" or (swap == "auto" and eyes_above_brows(layers))
     if swapped:  # in memory only
         layers["eyes"], layers["eyebrows"] = layers["eyebrows"], layers["eyes"]
-    run = MingRun(run_id, rdir, meta, layers, swapped=swapped)
+    run = MingRun(run_id, rdir, meta, layers, swapped=swapped, preset=preset.id)
     run.fixes = load_fixes(folder, sha, run.shape)
     _RUN_CACHE.clear()  # shortcut: keeps only the last split; enough for one open project
     _RUN_CACHE[key] = run
@@ -515,6 +638,12 @@ FIX_DIR = "fixes"
 # The parts a pixel can be fixed to: the kept parts, with the arm split in two.
 FIX_PARTS: tuple[str, ...] = tuple(
     x for p in PARTS[:-1] for x in (("right-arm", "left-arm") if p.id == "arms" else (p.id,)))
+
+
+def fix_parts(preset_id: str | None) -> tuple[str, ...]:
+    """The parts this preset has, as fix parts (in ``FIX_PARTS`` order): the UI's list."""
+    order = preset_of(preset_id).order
+    return tuple(p for p in FIX_PARTS if ("arms" if p in ARM_SLOTS else p) in order)
 
 
 def fix_label(part_id: str) -> str:
@@ -598,13 +727,14 @@ def _alpha(run: MingRun, part_id: str) -> np.ndarray:
 
 
 def visible_shares(run: MingRun) -> np.ndarray:
-    """``c_k = A_k * prod_{j above k} (1 - A_j)`` for every part, Ming order. ``(K, H, W)``."""
+    """``c_k = A_k * prod_{j above k} (1 - A_j)`` for every part, worked out in the run's
+    Ming order and stored in ``PARTS`` order. ``(K, H, W)``; a part the run lacks is 0."""
     if "visible" not in run._cache:
         out = np.zeros((len(PARTS), *run.shape), dtype=np.float64)
         through = np.ones(run.shape, dtype=np.float64)
-        for i, p in enumerate(PARTS):
-            a = _alpha(run, p.id)
-            out[i] = a * through
+        for pid in run.order:
+            a = _alpha(run, pid)
+            out[PART_INDEX[pid]] = a * through
             through = through * (1.0 - a)
         run._cache["visible"] = out
     return run._cache["visible"]
@@ -861,31 +991,44 @@ def slot_shapes(run: MingRun, base_alpha: np.ndarray, face: Mapping[str, np.ndar
 
 
 def _components(mask: np.ndarray) -> tuple[np.ndarray, int]:
-    """4-neighbour connected pieces of a bool mask: ``(labels, count)``, labels 0..count-1, -1 off.
+    """4-neighbour connected pieces of a bool mask: ``(labels, count)``, labels 0..count-1, -1 off."""
+    return _regions(np.zeros(mask.shape, np.int32), mask)
 
-    numpy only: every pixel takes the smallest index among its neighbours, with
+
+def _regions(values: np.ndarray, valid: np.ndarray, eight: bool = False) -> tuple[np.ndarray, int]:
+    """Connected pieces of equal ``values`` among the ``valid`` pixels (4 neighbours, or 8 with
+    ``eight``): ``(labels, count)``, labels 0..count-1, -1 off.
+
+    numpy only: every pixel takes the smallest index among its equal neighbours, with
     pointer jumping so long thin arms do not need one step per pixel."""
-    h, w = mask.shape
+    h, w = valid.shape
     big = h * w
-    lab = np.where(mask, np.arange(big).reshape(h, w), big)
+    steps = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    if eight:
+        steps += [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+    off = np.iinfo(np.int64).min
+    pv = np.full((h + 2, w + 2), off, dtype=np.int64)
+    pv[1:-1, 1:-1] = np.where(valid, values.astype(np.int64), off)
+    links = [((pv[1 + dy:h + 1 + dy, 1 + dx:w + 1 + dx] == pv[1:-1, 1:-1]) & valid, dy, dx) for dy, dx in steps]
+    lab = np.where(valid, np.arange(big, dtype=np.int64).reshape(h, w), big)
+    pl = np.full((h + 2, w + 2), big, dtype=np.int64)
     while True:
         old = lab
-        m = lab.copy()
-        m[1:, :] = np.minimum(m[1:, :], lab[:-1, :])
-        m[:-1, :] = np.minimum(m[:-1, :], lab[1:, :])
-        m[:, 1:] = np.minimum(m[:, 1:], lab[:, :-1])
-        m[:, :-1] = np.minimum(m[:, :-1], lab[:, 1:])
-        m = np.where(mask, m, big)
-        flat = np.append(m.ravel(), big)
-        for _ in range(4):  # pointer jumping
-            m = np.where(mask, flat[m], big)
-            flat = np.append(m.ravel(), big)
+        pl[1:-1, 1:-1] = lab
+        m = lab
+        for link, dy, dx in links:
+            m = np.where(link, np.minimum(m, pl[1 + dy:h + 1 + dy, 1 + dx:w + 1 + dx]), m)
+        while True:  # pointer jumping: follow each label to its label until it stays
+            nxt = np.where(valid, np.append(m.ravel(), big)[m], big)
+            if np.array_equal(nxt, m):
+                break
+            m = nxt
         lab = m
         if np.array_equal(lab, old):
             break
-    roots = np.unique(lab[mask])
+    roots, inv = np.unique(lab[valid], return_inverse=True)
     out = np.full((h, w), -1, dtype=np.int32)
-    out[mask] = np.searchsorted(roots, lab[mask])
+    out[valid] = inv.reshape(-1)
     return out, len(roots)
 
 
@@ -961,13 +1104,15 @@ def pose_box(run: MingRun, slot_id: str) -> np.ndarray:
     rows = np.zeros(h, dtype=bool)
     top = np.nonzero((_alpha(run, "head") >= 0.5).any(axis=1))[0]
     bottom = np.nonzero((_alpha(run, "bottomwear") >= 0.5).any(axis=1))[0]
+    if not bottom.size:  # 10 レイヤー版: the skirt is inside 服 (down to the feet)
+        bottom = np.nonzero((_alpha(run, "clothes") >= 0.5).any(axis=1))[0]
     y0 = int(top.min()) if top.size else 0
     y1 = int(bottom.max()) + 1 if bottom.size else h
     rows[y0:y1] = True
     return rows[:, None] & arm_sides(run)[ARM_SLOTS[slot_id]]
 
 
-POSE_KEEP_PARTS: tuple[str, ...] = ("head", "eyes", "eyebrows", "mouth", "front-hair")  # never redrawn for a pose
+POSE_KEEP_PARTS: tuple[str, ...] = ("head", "eyes", "eyebrows", "mouth", "front-hair", "ornament")  # never redrawn for a pose
 
 
 def pose_mask(run: MingRun, base_alpha: np.ndarray, slot_id: str, feather_px: float,
@@ -1121,12 +1266,26 @@ def owners(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
 
     A pixel goes to the part with the largest visible share. A visible base pixel
     where no kept part shows at least ``OWN_MIN`` takes the nearest owner (grown
-    step by step); anything still left is -2 ("その他").
+    step by step). Small islands of a part are then given to the part around them
+    (``_smooth_owners``); a pixel still without an owner takes the nearest one, even
+    across a gap (``_nearest_owner``). The 手直し come last. Every visible pixel has a part.
     """
     key = ("owners", hashlib.sha1(np.ascontiguousarray(base_alpha)).hexdigest())
     if key not in run._cache:
         run._cache[key] = _owners(run, base_alpha)
     return run._cache[key].copy()
+
+
+_STEPS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+def _shifted(arr: np.ndarray, dy: int, dx: int, fill: int) -> np.ndarray:
+    """``out[y, x] = arr[y - dy, x - dx]`` (the neighbour on that side), ``fill`` off the edge."""
+    out = np.full_like(arr, fill)
+    h, w = arr.shape
+    out[max(dy, 0):h + min(dy, 0), max(dx, 0):w + min(dx, 0)] = \
+        arr[max(-dy, 0):h + min(-dy, 0), max(-dx, 0):w + min(-dx, 0)]
+    return out
 
 
 def _owners(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
@@ -1142,29 +1301,91 @@ def _owners(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
         if not todo.any():
             break
         grown = own.copy()
-        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            shifted = np.full_like(own, -1)
-            ys = slice(max(dy, 0), own.shape[0] + min(dy, 0))
-            yd = slice(max(-dy, 0), own.shape[0] + min(-dy, 0))
-            xs = slice(max(dx, 0), own.shape[1] + min(dx, 0))
-            xd = slice(max(-dx, 0), own.shape[1] + min(-dx, 0))
-            shifted[ys, xs] = own[yd, xd]
+        for dy, dx in _STEPS:
+            shifted = _shifted(own, dy, dx, -1)
             take = (grown == -2) & (shifted >= 0)
             grown[take] = shifted[take]
         if np.array_equal(grown, own):
             break
         own = grown
         todo = own == -2
+    own = _smooth_owners(own, run.shape[1])
+    own = _nearest_owner(own)
     for pid, m in run.fixes.items():  # 手直し last; a later fix wins; a transparent pixel stays -1
         own[m & seen] = _fix_kept_index(pid)
     return own
 
 
+def _smooth_owners(own: np.ndarray, width: int) -> np.ndarray:
+    """まだらをならす: a part's 4-neighbour island smaller than ``MOTTLE_ISLAND_PX`` (scaled to the
+    picture) goes to the neighbouring part it shares the longest border with. Islands of
+    ``MOTTLE_KEEP`` (目・眉・口) stay. Repeated until nothing changes, at most ``MOTTLE_ROUNDS``
+    times (a move can leave a new small island). An island with no part around it stays."""
+    limit = scaled_area(MOTTLE_ISLAND_PX, width)
+    keep = np.array([PART_INDEX[p] for p in MOTTLE_KEEP])
+    k = len(KEPT)
+    for _ in range(MOTTLE_ROUNDS):
+        valid = own >= 0
+        lab, n = _regions(own, valid)
+        if n == 0:
+            break
+        sizes = np.bincount(lab[valid], minlength=n)
+        part_of = np.zeros(n, np.int64)
+        part_of[lab[valid]] = own[valid]
+        small = (sizes < limit) & ~np.isin(part_of, keep)
+        if not small.any():
+            break
+        votes = np.zeros(n * k, np.int64)
+        for dy, dx in _STEPS:
+            nb = _shifted(own, dy, dx, -1)
+            hit = valid & (nb >= 0) & (nb != own)
+            hit[hit] = small[lab[hit]]
+            votes += np.bincount(lab[hit].astype(np.int64) * k + nb[hit], minlength=n * k)
+        votes = votes.reshape(n, k)
+        move = small & (votes.max(axis=1) > 0)
+        if not move.any():
+            break
+        best = votes.argmax(axis=1).astype(np.int32)
+        where = valid.copy()
+        where[valid] = move[lab[valid]]
+        new = own.copy()
+        new[where] = best[lab[where]]
+        if np.array_equal(new, own):
+            break
+        own = new
+    return own
+
+
+def _nearest_owner(own: np.ndarray) -> np.ndarray:
+    """Every pixel still without an owner (-2) takes the nearest owner (4-neighbour steps,
+    also across transparent pixels, the same idea as ``_distance``)."""
+    todo = own == -2
+    if not todo.any():
+        return own
+    lab = np.where(own >= 0, own, -1)
+    if not (lab >= 0).any():
+        # shortcut: Ming showed no kept part anywhere; all goes to the bottom part (no data lost)
+        out = own.copy()
+        out[todo] = PART_INDEX[BELOW_ARMS[0]]
+        return out
+    while (todo & (lab < 0)).any():
+        grown = lab.copy()
+        for dy, dx in _STEPS:
+            shifted = _shifted(lab, dy, dx, -1)
+            take = (grown < 0) & (shifted >= 0)
+            grown[take] = shifted[take]
+        lab = grown
+    out = own.copy()
+    out[todo] = lab[todo]
+    return out
+
+
 def part_layers(run: MingRun, hollow: np.ndarray) -> list[tuple[str, str, np.ndarray]]:
     """Split the hollowed base into part layers, BOTTOM to top: ``(part_id, label, rgba)``.
 
-    The layers never overlap and together are exactly ``hollow``. A first
-    ``("other", "その他", ...)`` appears only when some pixel has no owner.
+    The layers never overlap and together are exactly ``hollow`` (every visible pixel
+    has an owner, ``owners``). Order: ``BELOW_ARMS``, 左腕・右腕, ``ABOVE_ARMS``. Parts
+    this run does not have are left out.
     """
     hollow = compose.to_rgba(hollow)
     own = owners(run, hollow[:, :, 3])
@@ -1173,21 +1394,93 @@ def part_layers(run: MingRun, hollow: np.ndarray) -> list[tuple[str, str, np.nda
     def cut(where: np.ndarray) -> np.ndarray:
         return np.where(where[:, :, None], hollow, np.uint8(0)).astype(np.uint8)
 
-    order = list(reversed(range(len(KEPT))))
-    order.remove(PART_INDEX["arms"])  # the arms go above the topwear (a raised arm is in front of it),
-    order.insert(order.index(PART_INDEX["topwear"]) + 1, PART_INDEX["arms"])  # still under the head
-    for k in order:
-        p = KEPT[k]
-        if p.id == "arms":  # one layer per arm (KEPT stays 10: the split comes after owners)
+    have = set(run.order)
+    for pid in (*BELOW_ARMS, "arms", *ABOVE_ARMS):
+        if pid not in have:
+            continue
+        k = PART_INDEX[pid]
+        if pid == "arms":  # one layer per arm (the split comes after owners)
             sides = arm_sides(run)
             for sid in ("left-arm", "right-arm"):
                 out.append((sid, SLOT_DEFS[sid].label, cut((own == k) & sides[ARM_SLOTS[sid]])))
             continue
-        out.append((p.id, p.label, cut(own == k)))
-    rest = own == -2
-    if rest.any():  # at the very bottom, so the front hair stays on top
-        out.insert(0, ("other", "その他", np.where(rest[:, :, None], hollow, np.uint8(0)).astype(np.uint8)))
+        out.append((pid, PART_BY_ID[pid].label, cut(own == k)))
     return out
+
+
+def _touch(a: np.ndarray, b: np.ndarray) -> int:
+    """How many 4-neighbour pixel pairs join masks ``a`` and ``b`` (the border they share)."""
+    n = int((a[1:, :] & b[:-1, :]).sum() + (a[:-1, :] & b[1:, :]).sum())
+    return n + int((a[:, 1:] & b[:, :-1]).sum() + (a[:, :-1] & b[:, 1:]).sum())
+
+
+def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
+                  keep: Sequence[str] = ()) -> list[tuple[str, str, np.ndarray]]:
+    """パーツのまとめ方 (``part_layers`` order, bottom to top, same pixels).
+
+    Fixed layers never overlap, so merging them changes nothing on screen as long as a
+    merged layer stays on its side of the arm folders. ``keep``: parts with a used slot
+    (a folder of their own); they stay as they are. Empty layers are dropped.
+
+    - "simple": every fixed part under the arms (``BELOW_ARMS``) becomes one 「体」 at the
+      bottom; ``INTO_HEAD`` parts go into 「頭」. The arms, 頭, 目・眉・口 and 前髪 stay, but a
+      tiny one (below) goes into its neighbour, keeping the neighbour's name.
+    - "detailed": one layer per part; names of merged parts are joined (「スカート・脚」).
+
+    Both: a fixed part under ``SMALL_PART_SHARE`` of the whole character goes into the part on
+    the same side of the arms it shares the longest border with (シンプル never merges 頭・前髪 away).
+    """
+    if layout not in LAYOUTS:
+        raise MingError(f"パーツのまとめ方が変です: {layout}")
+    keep = set(keep)
+    items = [[pid, label, img] for pid, label, img in pieces if (img[:, :, 3] > 0).any() or pid in keep]
+
+    def find(pid: str) -> list | None:
+        return next((it for it in items if it[0] == pid), None)
+
+    def fixed() -> list[list]:
+        return [it for it in items if it[0] not in keep and it[0] not in ARM_SLOTS]
+
+    def side(pid: str) -> str:
+        return "below" if pid in BELOW_ARMS or pid == BODY_ID else "above"
+
+    def px(it: list) -> int:
+        return int((it[2][:, :, 3] > 0).sum())
+
+    def merge(into: list, item: list, label: str) -> None:
+        on = item[2][:, :, 3] > 0
+        into[2] = np.where(on[:, :, None], item[2], into[2]).astype(np.uint8)
+        into[1] = label
+        items[:] = [it for it in items if it[0] != item[0]]
+
+    if layout == "simple":
+        below = [it for it in fixed() if it[0] in BELOW_ARMS]
+        if below:
+            body = below[0]  # the lowest: under the arm folders
+            for it in below[1:]:
+                merge(body, it, BODY_LABEL)
+            body[0], body[1] = BODY_ID, BODY_LABEL
+        head = find("head")
+        if head is not None:
+            for it in [it for it in fixed() if it[0] in INTO_HEAD]:
+                merge(head, it, head[1])
+    # A fixed part under SMALL_PART_SHARE of the character goes into the part on its side it
+    # touches most (also a part with a folder: fixed layers never overlap). シンプル keeps 頭・前髪.
+    stays = {"head", "front-hair", BODY_ID} if layout == "simple" else set()
+    total = sum(int((img[:, :, 3] > 0).sum()) for _, _, img in pieces)
+    while True:
+        small = sorted((it for it in fixed() if it[0] not in stays and px(it) < SMALL_PART_SHARE * total), key=px)
+        for it in small:
+            mine = it[2][:, :, 3] > 0
+            mates = [(o, _touch(mine, o[2][:, :, 3] > 0)) for o in items
+                     if o[0] != it[0] and o[0] not in ARM_SLOTS and side(o[0]) == side(it[0])]
+            mates = [m for m in mates if m[1] > 0]
+            if mates:
+                best = max(mates, key=lambda m: m[1])[0]
+                merge(best, it, best[1] if layout == "simple" else f"{best[1]}・{it[1]}")
+                break  # sizes changed: look again
+        else:
+            return [tuple(it) for it in items]  # type: ignore[misc]
 
 
 UNDERLAY_LABEL = "肌（下地）"
@@ -1281,15 +1574,14 @@ PART_COLORS: dict[str, tuple[int, int, int]] = {
     "front-hair": (230, 25, 75), "eyes": (60, 180, 75), "eyebrows": (255, 225, 25), "mouth": (245, 130, 48),
     "head": (255, 190, 210), "topwear": (0, 130, 200), "right-arm": (145, 30, 180), "left-arm": (70, 240, 240),
     "bottomwear": (240, 50, 230), "legs": (128, 128, 0), "back-hair": (0, 0, 128),
+    "clothes": (0, 128, 128), "ornament": (170, 110, 40),
 }
-OTHER_COLOR = (128, 128, 128)
 
 
 def owner_map(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
-    """Fix-part index (into ``FIX_PARTS``) of every pixel: arms split, -1 transparent, -2 その他."""
+    """Fix-part index (into ``FIX_PARTS``) of every pixel: arms split, -1 transparent."""
     own = owners(run, base_alpha)
     out = np.full(own.shape, -1, dtype=np.int32)
-    out[own == -2] = -2
     sides = arm_sides(run)
     for i, pid in enumerate(FIX_PARTS):
         k = _fix_kept_index(pid)
@@ -1309,18 +1601,18 @@ def owner_overlay(run: MingRun, base: np.ndarray, share: float = 0.5) -> Image.I
     color = flat.copy()
     for i, pid in enumerate(FIX_PARTS):
         color[own == i] = PART_COLORS[pid]
-    color[own == -2] = OTHER_COLOR
     shown = own != -1
     out = np.where(shown[:, :, None], flat * (1.0 - share) + color * share, flat)
     return Image.fromarray(np.rint(out).astype(np.uint8), "RGB")
 
 
-def overlay_legend() -> str:
-    """HTML legend of ``owner_overlay``'s colours."""
+def overlay_legend(preset_id: str | None = None) -> str:
+    """HTML legend of ``owner_overlay``'s colours (the parts of this preset; all without one)."""
+    shown = fix_parts(preset_id) if preset_id else FIX_PARTS
     items = [f'<span style="display:inline-block;margin:2px 8px 2px 0">'
              f'<span style="display:inline-block;width:12px;height:12px;border-radius:3px;'
              f'background:rgb{PART_COLORS[pid]};vertical-align:middle"></span> {fix_label(pid)}</span>'
-             for pid in FIX_PARTS]
+             for pid in shown]
     return "".join(items)
 
 
@@ -1336,11 +1628,12 @@ def _font(size: int):
 
 
 def contact_sheet(run: MingRun, seconds: float | None = None, cell_w: int = 240) -> Image.Image:
-    """11 layers on a checkerboard, 6 per row, with Japanese names."""
+    """The run's layers (Ming order) on a checkerboard, 6 per row, with Japanese names."""
     h, w = run.shape
     cell_h = round(cell_w * h / w)
     cols, pad, label_h, title_h = 6, 10, 26, 40
-    rows = (len(PARTS) + cols - 1) // cols
+    parts = preset_of(run.preset).parts
+    rows = (len(parts) + cols - 1) // cols
     sheet = Image.new("RGB", (pad + cols * (cell_w + pad), title_h + rows * (cell_h + label_h + pad) + pad),
                       (246, 246, 248))
     draw = ImageDraw.Draw(sheet)
@@ -1351,7 +1644,7 @@ def contact_sheet(run: MingRun, seconds: float | None = None, cell_w: int = 240)
     yy, xx = np.mgrid[0:cell_h, 0:cell_w]
     checker = np.where((((yy // 10) + (xx // 10)) % 2 == 0)[:, :, None], 225, 250).astype(np.uint8)
     checker = Image.fromarray(np.repeat(checker, 3, axis=2), "RGB").convert("RGBA")
-    for i, p in enumerate(PARTS):
+    for i, p in enumerate(parts):
         r, col = divmod(i, cols)
         x = pad + col * (cell_w + pad)
         y = title_h + r * (cell_h + label_h + pad)

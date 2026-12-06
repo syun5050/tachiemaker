@@ -152,6 +152,16 @@
         "note": "11 layers (ImageFromBatch 1..11; frame 0 is Ming's composite)"
       }
     },
+    "ming_layer_bf16_api.json": {
+      "prompt": {"node_id": "57", "input_name": "prompt"},
+      "image": {"node_id": "49", "input_name": "image"},
+      "seed": {"node_id": "26", "input_name": "noise_seed"},
+      "layers": {"node_id": "66", "input_name": "layers", "note": "10 for the whole picture, 6 for the face pass"},
+      "length": {"node_id": "75", "input_name": "length", "note": "equals layers"},
+      "lora_name": {"node_id": "100", "input_name": "lora_name", "note": "Tachie LoRA; dropped when the strength is 0"},
+      "strength_model": {"node_id": "100", "input_name": "strength_model"},
+      "output": {"node_id": "16", "note": "10 layers (ImageFromBatch 1..10; frame 0 is Ming's composite)"}
+    },
     "sdxl_base_api.json": {
       "prompt": {
         "node_id": "3",

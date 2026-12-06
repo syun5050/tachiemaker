@@ -555,9 +555,10 @@ def build_export_spec(folder: str | Path, project) -> "ExportSpec":
     base = pt.load_base(folder)
     hollow = cp.to_image(cp.hollow_base(base, ranges))
     slots = []
+    star = "*" if project.radio_names else ""  # 「1 つだけ選ぶ」 names (PSDTool)
     for s in project.slots:
         variants = [
-            VariantSpec(v.id, v.label,
+            VariantSpec(v.id, star + v.label,
                         Image.open(pt.variant_dir(folder, s.id, v.id) / "layer.png").convert("RGBA"))
             for v in s.variants
         ]
@@ -569,9 +570,10 @@ def build_export_spec(folder: str | Path, project) -> "ExportSpec":
     return ExportSpec((base.shape[1], base.shape[0]), hollow, slots, stack)
 
 
-def ming_stack(folder: Path, project, hollow: np.ndarray):
+def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = None):
     """With a current Ming split: part layers (back hair at the bottom, front hair on
-    top), each slot's group just above its part. None without a split (usual PSD)."""
+    top), each slot's group just above its part, merged by ``layout`` (default the
+    project's ``ming.part_layout``). None without a split (usual PSD)."""
     from . import compose as cp
     from . import mingparts as mp
     from .export import StackItem
@@ -584,11 +586,16 @@ def ming_stack(folder: Path, project, hollow: np.ndarray):
     used = set(pt.used_slots(project))
     exported = [s for s in project.slots if s.id in used]
     slot_labels = {s.label for s in exported}
+    keep = {mp.SLOT_PART.get(s.id) for s in exported} - {None}
+    if any(sid in used for sid in mp.FACE_SLOTS):
+        keep.add("head")  # the 肌（下地） goes just above 頭: the layer must stay where it is
+    pieces = mp.layout_layers(mp.part_layers(run, hollow), layout or project.ming.part_layout, keep)
+    present = {pid for pid, _, _ in pieces}
     placed: dict[str, list[str]] = {}
     for s in exported:
         part = mp.SLOT_PART.get(s.id)
-        known = part in mp.PART_INDEX or part in mp.ARM_SLOTS  # 右腕・左腕 are layers of their own
-        placed.setdefault(part if known else "", []).append(s.id)
+        # 右腕・左腕 are layers of their own; a part this split lacks goes under the front hair
+        placed.setdefault(part if part in present else "", []).append(s.id)
     stack: list[StackItem] = []
     face_used = [sid for sid in mp.FACE_SLOTS if sid in used]
     underlay = None
@@ -599,7 +606,7 @@ def ming_stack(folder: Path, project, hollow: np.ndarray):
             target |= ranges[sid]
         img = mp.skin_underlay(run, pt.load_base(folder), target)
         underlay = cp.to_image(img) if (img[:, :, 3] > 0).any() else None
-    for part_id, label, img in mp.part_layers(run, hollow):  # bottom to top
+    for part_id, label, img in pieces:  # bottom to top
         if part_id == "front-hair":  # slots with no part (小物 …) go just under the front hair
             stack.extend(StackItem("slot", sid) for sid in reversed(placed.pop("", [])))
         empty = not (img[:, :, 3] > 0).any()
@@ -640,7 +647,7 @@ def build_manifest(folder: Path, project, spec, set_id: str, psd_hash: str, read
         for v in s.variants:
             meta = _variant_meta(folder, s.id, v.id)
             variants.append({
-                "id": v.id, "label": v.label, "layer_name": v.label,
+                "id": v.id, "label": v.label, "layer_name": ("*" if project.radio_names else "") + v.label,
                 "default": v.id == ss.default,
                 "prompt": meta.get("prompt"), "seed": meta.get("seed"),
                 "lora": meta.get("lora"), "lora_strength": meta.get("strength"),
@@ -655,12 +662,12 @@ def build_manifest(folder: Path, project, spec, set_id: str, psd_hash: str, read
 
         run = mp.load_current(folder, project.ming.swap_eyes_brows)
         extra = {
-            "layout": "ming-parts",
+            "layout": "ming-parts", "part_layout": project.ming.part_layout, "radio_names": project.radio_names,
             "layers_bottom_to_top": [
                 {"kind": "group", "slot": it.label, "name": project.slot(it.label).label} if it.kind == "slot"
                 else {"kind": "pixel", "name": it.label} for it in spec.stack],
             "ming": {k: run.meta.get(k) for k in (
-                "run_id", "workflow", "workflow_sha256", "models", "seed", "seconds", "ming_size",
+                "run_id", "workflow", "workflow_sha256", "models", "seed", "seconds", "ming_size", "preset",
                 "mouth_almost_empty", "alignment_iou")} if run else None,
         }
     return {
@@ -707,6 +714,7 @@ def export_project(folder: str | Path, project, out_dir: str | Path | None = Non
                  hashlib.sha256(it.image.tobytes()).hexdigest() if it.image is not None else "")
                 for it in spec.stack])]
               if spec.stack is not None else []),
+            *([("radio-names",)] if project.radio_names else []),  # old IDs stay as they were
         )
         set_id = f"set-{fp[:12]}"
         exports = Path(out_dir) if out_dir else folder / "exports"

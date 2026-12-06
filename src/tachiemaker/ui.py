@@ -178,18 +178,24 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     bg1 = gr.Radio(list(BACKGROUNDS), value="白", label="プレビューの背景")
                     btn_cut = gr.Button("✂ 背景を透過する", variant="primary", size="lg")
                     btn_split = gr.Button("🧩 パーツに分ける", size="lg")
+                    split_note = gr.Markdown(mingparts.preset_of(ws.project.ming.preset).note, elem_classes="tm-hint")
                     with gr.Accordion("⚙ パーツ分けの設定（Ming-Image 0.2 Design-Layer・ComfyUI）", open=False):
-                        gr.Markdown("透過済みの基準絵を 11 レイヤーに分けます（背景は使いません）。"
+                        gr.Markdown("透過済みの基準絵をレイヤーに分けます（背景は使いません）。"
                                     "ComfyUI に Ming のモデルが無いときは、今までどおりの動きのままです。",
                                     elem_classes="tm-hint")
-                        ming_prompt = gr.Textbox(value=default_ming_prompt(), label="Ming への指示文（レイヤーの説明）",
-                                                 lines=6)
+                        ming_preset = gr.Radio(
+                            choices=[("BF16 版 + Tachie LoRA（10 レイヤー）", "bf16-10"), ("int8 版（11 レイヤー）", "int8-11")],
+                            value=ws.project.ming.preset, label="Ming の種類",
+                            info="BF16 版は VRAM 約 23 GB・1 回 約 8 分半。モデルが無いときは止まります（int8 には切り替えません）")
+                        ming_prompt = gr.Textbox(value=default_ming_prompt(None, ws.project.ming.preset),
+                                                 label="Ming への指示文（レイヤーの説明）", lines=6)
                         ming_seed = gr.Number(value=42, precision=0, minimum=0, label="シード（乱数）")
-                        ming_face = gr.Checkbox(value=ws.project.ming.face_pass,
+                        ming_face = gr.Checkbox(value=ws.face_pass_on(),
                                                 label="顔パス（顔を切り出して大きくし、もう一度分ける。目・眉・口が取れやすい。"
-                                                      "時間は 1〜3 分ふえます）")
+                                                      "時間は 1〜5 分ふえます。既定は int8 版でオン、BF16 版でオフ）")
                         ming_lora = gr.Dropdown(choices=lora_choices(), value=ws.project.ming.lora or _NO_LORA,
-                                                label="Ming 用 LoRA（パーツ分けだけに使う）", allow_custom_value=True)
+                                                label="Ming 用 LoRA（パーツ分けだけに使う。なし = BF16 版は Tachie LoRA 1.0）",
+                                                allow_custom_value=True)
                         ming_lora_strength = gr.Slider(0, 2, value=ws.project.ming.lora_strength, step=0.05,
                                                        label="Ming 用 LoRA の強さ（0 = LoRA なし）")
                         ming_swap = gr.Dropdown(
@@ -217,7 +223,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
                             "パーツを選び「この色の所を ○○ にする」を押します。直した内容は保存され、"
                             "パーツ分けをやり直しても（同じ基準絵なら）使い続けます。",
                             elem_classes="tm-hint")
-                gr.HTML(mingparts.overlay_legend())
+                gr.HTML(mingparts.overlay_legend(ws.project.ming.preset))
                 with gr.Row(equal_height=False):
                     fix_view = gr.Image(label="色分け表示", interactive=False, type="pil", height=520,
                                         format="png")
@@ -226,9 +232,10 @@ def build_app(ws: Workspace) -> gr.Blocks:
                         brush=gr.Brush(colors=[("#000000", 0.7)], color_mode="fixed", default_size=12),
                         layers=False, height=520)
                 with gr.Row():
-                    fix_part = gr.Dropdown(choices=[(mingparts.fix_label(p), p) for p in mingparts.FIX_PARTS],
-                                           value=mingparts.FIX_PARTS[0], label="パーツ")
-                    btn_fix = gr.Button(f"この色の所を「{mingparts.fix_label(mingparts.FIX_PARTS[0])}」にする",
+                    fix_list = mingparts.fix_parts(ws.project.ming.preset)
+                    fix_part = gr.Dropdown(choices=[(mingparts.fix_label(p), p) for p in fix_list],
+                                           value=fix_list[0], label="パーツ")
+                    btn_fix = gr.Button(f"この色の所を「{mingparts.fix_label(fix_list[0])}」にする",
                                         variant="primary")
                     btn_fix_clear = gr.Button("手直しを全部消す", variant="stop")
 
@@ -510,10 +517,10 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return gr.update(), gr.update(), _msg(e)
 
-            def do_split(text, sd, face, lora, strength, swap):
+            def do_split(text, sd, face, lora, strength, swap, preset):
                 try:
                     lora = None if lora in (None, "", _NO_LORA) else lora
-                    ws.set_ming_options(lora, float(strength or 0.0), bool(face), swap)
+                    ws.set_ming_options(lora, float(strength or 0.0), bool(face), swap, preset)
                     sheet, msg = ws.split_parts(text, int(sd or 0))
                     gr.Info(msg)
                     return sheet, gr.update(choices=slot_choices()), msg
@@ -524,7 +531,17 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
             slot_added = btn_slot.click(do_add_slot, [new_slot_id, new_slot_label], [slot_dd, status])
             split_done = btn_split.click(do_split, [ming_prompt, ming_seed, ming_face, ming_lora,
-                                                    ming_lora_strength, ming_swap], [base_img, slot_dd, status])
+                                                    ming_lora_strength, ming_swap, ming_preset],
+                                         [base_img, slot_dd, status])
+
+            def do_preset(preset):
+                """Another Ming setup: its instruction, its note by the button and its face pass default
+                (saved on 「パーツに分ける」)."""
+                p = mingparts.preset_of(preset)
+                return (gr.update(value=default_ming_prompt(None, p.id)), gr.update(value=p.note),
+                        gr.update(value=p.face_pass))
+
+            ming_preset.change(do_preset, ming_preset, [ming_prompt, split_note, ming_face])
             split_done.then(do_fix_refresh, None, [fix_view, fix_editor])
             btn_load.click(do_load_base, None, [editor, status])
             btn_run.click(do_run, [slot_dd, editor, prompt, seed, count],
@@ -614,6 +631,11 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 with gr.Column(scale=2, elem_classes="tm-left"):
                     gr.Markdown("全組チェックに合格すると、**PSD**（YMM4 でそのまま使える）と manifest.json を"
                                 "書き出します。部位どうしが重なっていると止まります。", elem_classes="tm-hint")
+                    part_layout = gr.Radio(
+                        choices=[("シンプル", "simple"), ("細かく", "detailed")], value=ws.project.ming.part_layout,
+                        label="パーツのまとめ方",
+                        info="シンプル＝差し替えない服や後ろ髪を「体」1枚にまとめる。"
+                             "細かく＝パーツごとに分ける（とても小さいパーツはとなりにまとめる）")
                     with gr.Row():
                         btn_export = gr.Button("📦 PSD を書き出す", variant="primary", size="lg", scale=1,
                                                elem_id="tm-export")
@@ -626,8 +648,9 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     export_img = gr.Image(label="PSD の初期表示（各部位の既定）", interactive=False, type="pil",
                                           height=640, format="png")
 
-            def do_export():
+            def do_export(layout=None):
                 try:
+                    ws.set_part_layout(layout)
                     r = ws.export()
                     rows = [[c["name"], "OK" if c["ok"] else "NG", c["detail"]] for c in r.record["checks"]]
                     files = [str(r.set_dir / "character.psd"), str(r.set_dir / "manifest.json")]
@@ -655,7 +678,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED:
                     return None
 
-            btn_export.click(do_export, None, [out_folder, out_files, out_checks, status])
+            btn_export.click(do_export, part_layout, [out_folder, out_files, out_checks, status])
             btn_open.click(do_open, out_folder, status)
             export_tab.select(export_preview, None, export_img)
 

@@ -119,10 +119,77 @@ def set_base_rgba(folder: str | Path, rgba: Image.Image) -> None:
 
 
 def load_base(folder: str | Path) -> np.ndarray:
+    """The base picture every step uses (RGBA). With the project's ``clean_specks`` (default
+    on) the specks are taken out first (``clean_base``); base_rgba.png itself is never changed."""
     path = Path(folder) / "base" / "base_rgba.png"
     if not path.is_file():
         raise PartsError("基準絵がありません。先に取り込んでください")
-    return compose.to_rgba(Image.open(path))
+    return _cleaned(path)[0].copy()
+
+
+def base_specks(folder: str | Path) -> int | None:
+    """How many speck pixels ``load_base`` took out; None when cleaning is off."""
+    path = Path(folder) / "base" / "base_rgba.png"
+    if not path.is_file():
+        raise PartsError("基準絵がありません。先に取り込んでください")
+    return _cleaned(path)[1]
+
+
+def speck_mask(folder: str | Path) -> np.ndarray:
+    """Pixels ``load_base`` made transparent (bool; all False when cleaning is off)."""
+    path = Path(folder) / "base" / "base_rgba.png"
+    raw = compose.to_rgba(Image.open(path))
+    return (raw[:, :, 3] > 0) & (_cleaned(path)[0][:, :, 3] == 0)
+
+
+def clean_base(rgba: np.ndarray) -> tuple[np.ndarray, int]:
+    """土台のゴミを消す: pixels with alpha ``SPECK_ALPHA`` or less, and islands (8 neighbours)
+    away from the main body smaller than ``SPECK_ISLAND_PX`` (scaled to the picture), become
+    transparent (the colour is kept). Returns ``(cleaned copy, pixels removed)``."""
+    out = compose.to_rgba(rgba).copy()
+    a = out[:, :, 3]
+    if a.min() == 255:
+        return out, 0  # opaque (not cut out yet): nothing to clean
+    before = int((a > 0).sum())
+    a[a <= mingparts.SPECK_ALPHA] = 0
+    vis = a > 0
+    if vis.any():
+        lab, n = mingparts._regions(np.zeros(a.shape, np.int32), vis, eight=True)
+        sizes = np.bincount(lab[vis], minlength=n)
+        drop = sizes < mingparts.scaled_area(mingparts.SPECK_ISLAND_PX, a.shape[1])
+        drop[int(sizes.argmax())] = False  # the main body always stays
+        if drop.any():
+            gone = vis.copy()
+            gone[vis] = drop[lab[vis]]
+            a[gone] = 0
+    return out, before - int((a > 0).sum())
+
+
+# The cleaned base by (file, its stamp, project.yaml stamp): labelling the islands takes a second.
+_CLEAN_CACHE: dict[tuple[Any, ...], tuple[np.ndarray, int | None]] = {}
+
+
+def _clean_on(folder: Path) -> bool:
+    from .project import load_project
+
+    try:
+        return bool(load_project(folder).clean_specks)
+    except (OSError, ValueError):
+        return True  # no (readable) project.yaml: the default
+
+
+def _cleaned(path: Path) -> tuple[np.ndarray, int | None]:
+    folder = path.parent.parent
+    on = _clean_on(folder)
+    st = path.stat()
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size, on)
+    hit = _CLEAN_CACHE.get(key)
+    if hit is None:
+        raw = compose.to_rgba(Image.open(path))
+        hit = clean_base(raw) if on else (raw, None)
+        _CLEAN_CACHE.clear()  # shortcut: one base kept; enough for one open project
+        _CLEAN_CACHE[key] = hit
+    return hit
 
 
 def stale_variants(folder: str | Path) -> list[str]:
@@ -535,7 +602,7 @@ def _variant_files(folder: str | Path, project: Project):
 # An arm variant is a layer ON TOP: the PSD cuts out only the arm shape (its range), and the
 # variant layer also holds what the redraw changed around it (a raised arm in front of the
 # topwear). These slots sit under the arms in the PSD, so an arm layer may cover them.
-ARM_BELOW: tuple[str, ...] = ("topwear", "bottomwear", "legs", "back-hair")
+ARM_BELOW: tuple[str, ...] = ("topwear", "bottomwear", "legs", "back-hair", "clothes")
 ARM_CHANGE_GROW = 3  # changed pixels are grown this much (inside the mask) to close small holes
 # 腕のポーズ: the English instruction draft. {side} is the side of the PICTURE the arm is on
 # (右腕 = the left side of the picture, split_arms).

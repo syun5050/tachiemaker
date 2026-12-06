@@ -41,7 +41,7 @@ def main(argv: list[str]) -> int:
     base = Image.fromarray(base_from(small), "RGBA").resize(size, Image.Resampling.NEAREST)  # = the layers stacked
     base.save(folder / "mock-base.png")
     ws.import_base(folder / "mock-base.png")
-    _, msg = ws.store_split(layers, {"seconds": 0.0, "note": "mock split (tests/mock_split_demo.py)"})
+    _, msg = ws.store_split(layers, {"seconds": 0.0, "note": "mock split (tests/mock_split_demo.py)", "preset": "int8-11"})
     print(msg)
     print(f"python -m tachiemaker.ui {folder} --open")
     return 0

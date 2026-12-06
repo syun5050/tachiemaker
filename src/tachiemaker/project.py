@@ -71,13 +71,21 @@ class MingConfig(_Strict):
 
     lora: str | None = None  # a LoRA of the Ming model (ComfyUI loras list)
     lora_strength: float = Field(default=0.0, ge=0, le=2)  # 0 = the same graph as without a LoRA
-    face_pass: bool = True  # split the face once more, larger (design 4)
+    # split the face once more, larger (design 4). None = the preset's default (bf16-10: off,
+    # because on both test pictures it made the BF16 face worse; int8-11: on).
+    face_pass: bool | None = None
     # What the face pass sends under the transparency: "rgb" = the picture's RGB as it is
     # (the alpha is dropped, the better result on the test picture), "white" = on white.
     face_pass_backdrop: Literal["rgb", "white"] = "rgb"
     # 目と眉の入れ替え: "auto" swaps Ming's 目 and 眉 layers when the 目 layer sits above the 眉
     # layer (some Ming runs mix them up), "on" always, "off" never. Saved Ming files stay as they are.
     swap_eyes_brows: Literal["auto", "on", "off"] = "auto"
+    # Which Ming setup 「パーツに分ける」 uses (mingparts.PRESETS): "bf16-10" = BF16 + Tachie LoRA,
+    # 10 layers; "int8-11" = the int8 model, 11 layers. A split keeps the preset it was made with.
+    preset: Literal["bf16-10", "int8-11"] = "bf16-10"
+    # パーツのまとめ方 in the PSD: "simple" = the fixed clothes and back hair under the arms become
+    # one 「体」; "detailed" = one layer per part (parts under 1% of the character are merged).
+    part_layout: Literal["simple", "detailed"] = "simple"
 
 
 class Variant(_Strict):
@@ -158,6 +166,11 @@ class Project(_Strict):
     slot_grow_px: dict[str, int] = Field(default_factory=dict)
     # 腕の「ポーズを変える（範囲を広げる）」: arm slot IDs whose range is the whole movable box
     slot_pose: list[str] = Field(default_factory=list)
+    # 土台のゴミを消す: faint pixels and small islands away from the body are made transparent
+    # when the base is read (parts.load_base). base_rgba.png itself is never changed.
+    clean_specks: bool = True
+    # 差分の絵の名前の先頭に「*」を付ける（PSDTool などの「フォルダの中から 1 つだけ選ぶ」形）
+    radio_names: bool = False
 
     @field_validator("slot_pose")
     @classmethod

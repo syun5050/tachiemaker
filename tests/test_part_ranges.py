@@ -10,13 +10,13 @@ from PIL import Image
 from tachiemaker import compose, export, mingparts, parts, sets
 from tachiemaker.workspace import Workspace
 
-from test_ming_v1 import H, W, SKIN, _rect, base_from, make_ws, ming_layers
+from test_ming_v1 import H, W, SKIN, _rect, as_int8, base_from, make_ws, ming_layers
 
 EYES, BROWS = mingparts.PART_INDEX["eyes"], mingparts.PART_INDEX["eyebrows"]
 
 
 def _ws_from(tmp_path, layers) -> Workspace:
-    ws = Workspace.create(tmp_path, "m", W, H)
+    ws = as_int8(Workspace.create(tmp_path, "m", W, H))
     Image.fromarray(base_from(layers), "RGBA").save(tmp_path / "in.png")
     ws.import_base(tmp_path / "in.png")
     ws.store_split([Image.fromarray(a, "RGBA") for a in layers], {"seconds": 1.0})
@@ -155,6 +155,7 @@ def _part_pixels(spec) -> dict[str, int]:
 
 def test_pose_arms_keep_topwear_skirt_and_front_hair_in_the_psd_and_sit_above_the_topwear(tmp_path):
     ws = make_ws(tmp_path, mouth=True)
+    ws.set_part_layout("detailed")  # one layer per part, so 上着 and スカート can be counted
     base = parts.load_base(tmp_path)
     own = mingparts.owners(ws.ming(), base[:, :, 3])
     whole = {p.label: int(((own == mingparts.PART_INDEX[p.id]) & (base[:, :, 3] >= 128)).sum())
@@ -173,8 +174,9 @@ def test_pose_arms_keep_topwear_skirt_and_front_hair_in_the_psd_and_sit_above_th
         hair_brow = int(((own == mingparts.PART_INDEX[pid]) & ranges["eyebrows"]).sum())
         assert n > 0 and got[label] >= n - taken - hair_brow and got[label] > 0.8 * n, label
     names = [(it.kind, it.label) for it in spec.stack]
+    head = next(n for n in names if n[0] == "pixel" and n[1].startswith("頭"))  # tiny parts may be merged in
     for sid in ("right-arm", "left-arm"):  # the arm folders: above the topwear, below the head
-        assert names.index(("pixel", "上着")) < names.index(("slot", sid)) < names.index(("pixel", "頭"))
+        assert names.index(("pixel", "上着")) < names.index(("slot", sid)) < names.index(head)
     layer = np.asarray(next(v.image for s in spec.slots if s.id == "right-arm" for v in s.variants if v.id == "v1"))
     assert layer[50, 32, 3] > 0 and not ranges["right-arm"][50, 32]  # the new arm is laid over the topwear
     assert layer[12, 32, 3] == 0 and layer[30, 36, 3] == 0  # never over the front hair or the face

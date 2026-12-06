@@ -10,7 +10,7 @@ from PIL import Image
 from tachiemaker import compose, mingparts, parts
 from tachiemaker.workspace import Workspace
 
-from test_ming_v1 import H, W, base_from, make_ws, ming_layers
+from test_ming_v1 import H, W, as_int8, base_from, make_ws, ming_layers
 
 
 def _paint(y0, y1, x0, x1) -> Image.Image:
@@ -25,12 +25,12 @@ def _use(ws, slot_id, mask=None, vid="v1"):
     return res
 
 
-MING_IDS = [d.id for d in mingparts.SLOT_TABLE if d.how != "paint"]
+MING_IDS = [d.id for d in mingparts.slot_table("int8-11") if d.how != "paint"]
 
 
 def test_split_sets_up_the_table_slots_in_order(tmp_path):
     ws = make_ws(tmp_path, mouth=True)
-    assert [s.id for s in ws.project.slots] == [d.id for d in mingparts.SLOT_TABLE]
+    assert [s.id for s in ws.project.slots] == [d.id for d in mingparts.slot_table("int8-11")]
     assert ws.project.slot("legs").label == "脚" and ws.project.slot("head").label == "顔（肌）"
     assert all(ws.ming_handles(s) for s in MING_IDS) and not ws.ming_handles("accessory")
 
@@ -153,7 +153,7 @@ def test_without_ming_the_five_old_slots_stay_painted(tmp_path):
 def test_empty_part_needs_painting(tmp_path):
     layers = ming_layers(True)
     layers[mingparts.PART_INDEX["back-hair"]][:] = 0  # Ming found no back hair
-    ws = Workspace.create(tmp_path, "m", W, H)
+    ws = as_int8(Workspace.create(tmp_path, "m", W, H))
     Image.fromarray(base_from(layers), "RGBA").save(tmp_path / "in.png")
     ws.import_base(tmp_path / "in.png")
     ws.store_split([Image.fromarray(a, "RGBA") for a in layers], {})
@@ -237,7 +237,7 @@ def test_psd_has_right_and_left_arm_layers(tmp_path):
     names = [l.name for l in psd]
     assert psd[names.index("右腕")].is_group() and not psd[names.index("左腕")].is_group()
     assert len(names) == len(set(names))
-    assert names.index("上着") < names.index("左腕") < names.index("頭")  # the arms are in front of the topwear
+    assert names.index("体") < names.index("左腕") < names.index("頭")  # the arms are in front of the clothes (体)
 
 
 # -- task 5: fixes and the colour view -------------------------------------------------------

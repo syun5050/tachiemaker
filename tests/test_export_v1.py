@@ -90,8 +90,13 @@ def test_default_selection_psd_equals_base(tmp_path):
     p = _make(tmp_path)
     spec = sets.build_export_spec(tmp_path, p)
     ref = export.reference_state(spec, spec.default_selection())
-    base = Image.open(tmp_path / "base" / "base_rgba.png").convert("RGBA")
+    # the PSD is made from the cleaned base (土台のゴミ: faint pixels and specks are transparent)
+    base = compose.to_image(parts.load_base(tmp_path))
     assert max(export.max_diff_on_backgrounds(ref, base).values()) <= 1
+    raw = np.asarray(Image.open(tmp_path / "base" / "base_rgba.png").convert("RGBA"))
+    gone = parts.speck_mask(tmp_path)
+    assert parts.base_specks(tmp_path) == int(gone.sum())
+    assert np.array_equal(np.asarray(base)[~gone], raw[~gone])  # nothing else changed
 
 
 def test_export_is_reused(tmp_path):

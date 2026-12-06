@@ -321,17 +321,28 @@ class Workspace:
         """True when Ming makes this slot's range (painting is optional)."""
         return parts.ming_makes(self.folder, self.project, self.ming(), slot_id)
 
-    def set_ming_options(self, lora: str | None, strength: float, face_pass: bool,
-                         swap: str | None = None) -> None:
-        """Settings of "パーツに分ける" (saved in project.yaml, ``ming``). ``swap``: 目と眉の入れ替え."""
+    def set_ming_options(self, lora: str | None, strength: float, face_pass: bool | None,
+                         swap: str | None = None, preset: str | None = None) -> None:
+        """Settings of "パーツに分ける" (saved in project.yaml, ``ming``). ``swap``: 目と眉の入れ替え;
+        ``preset``: which Ming setup (``mingparts.PRESETS``)."""
         cfg = self.project.ming
         cfg.lora = lora or None
         cfg.lora_strength = float(strength)
-        cfg.face_pass = bool(face_pass)
+        cfg.face_pass = None if face_pass is None else bool(face_pass)
         if swap is not None:
             cfg.swap_eyes_brows = swap  # type: ignore[assignment]  # range check below
+        if preset is not None:
+            cfg.preset = preset  # type: ignore[assignment]  # range check below
         self.project.ming = type(cfg).model_validate(cfg.model_dump())  # range check before saving
         self.save()
+
+    def set_part_layout(self, layout: str | None) -> None:
+        """パーツのまとめ方 of the PSD: "simple" / "detailed" (saved in project.yaml)."""
+        if layout and layout != self.project.ming.part_layout:
+            cfg = self.project.ming.model_dump()
+            cfg["part_layout"] = layout
+            self.project.ming = type(self.project.ming).model_validate(cfg)
+            self.save()
 
     def split_parts(self, prompt: str | None = None, seed: int = 42) -> tuple[Image.Image, str]:
         """「パーツに分ける」: 11 Ming layers from the transparent base, stored in ming/.
@@ -340,7 +351,7 @@ class Workspace:
         changes and the message says why (everything works the old way).
         Adds the slots 目・眉・口 when missing.
         """
-        from .backends.comfyui import ComfyUIBackend
+        from .backends.comfyui import ComfyUIBackend, bundled_path
         from .backends.ming import MingLayerClient
 
         # Ming only runs on ComfyUI. With the mock redraw engine selected, Ming still
@@ -355,40 +366,53 @@ class Workspace:
         if base[:, :, 3].min() == 255:
             raise parts.PartsError("パーツに分けられません: 先に「背景を透過する」を押して、透過した基準絵を作ってください")
         cfg = self.project.ming
-        lora = cfg.lora if cfg.lora and cfg.lora_strength != 0 else None
+        preset = mingparts.preset_of(cfg.preset)
+        # the project's own Ming LoRA, else the preset's (BF16: Tachie LoRA 1.0)
+        lora_name, strength = (cfg.lora, cfg.lora_strength) if cfg.lora else (preset.lora, preset.lora_strength)
+        lora = lora_name if lora_name and strength != 0 else None
+        prompt = prompt if prompt and prompt.strip() else mingparts.default_prompt(None, preset.id)
+        if not prompt.strip():
+            raise BackendError(f"パーツに分けられません: {preset.layer_count} レイヤーの指示文がまだ入っていません"
+                               "（パーツ分けの設定の「Ming への指示文」に入れてください）")
         try:
-            client = MingLayerClient(comfy)
+            client = MingLayerClient(comfy, bundled_path(preset.workflow))
             comfy.ping()
             if lora and lora not in comfy.list_loras():
-                raise BackendError(f"LoRA {lora} が ComfyUI の models/loras にありません")
-            client.preflight(lora, cfg.lora_strength)
+                raise BackendError(f"{lora} が見つかりません（ComfyUI の models/loras にありません）")
+            client.preflight(lora, strength)
         except BackendError as exc:
             raise BackendError(f"パーツに分けられません: {exc}") from exc
-        prompt = prompt if prompt and prompt.strip() else mingparts.default_prompt()
         sent_sha = parts.base_rgba_sha(self.folder)
         layers, seconds = client.decompose(compose.to_image(base), prompt, seed, tag=sent_sha[:12],
-                                           lora=lora, lora_strength=cfg.lora_strength)
+                                           layers=preset.layer_count, lora=lora, lora_strength=strength,
+                                           flatten=preset.flatten)
         meta = {
-            "seconds": round(seconds, 1), "prompt": prompt, "seed": int(seed),
+            "seconds": round(seconds, 1), "prompt": prompt, "seed": int(seed), "preset": preset.id,
+            "backdrop": "white" if preset.flatten else "rgb",
             "workflow": client.path.name, "workflow_sha256": client.workflow_sha256,
-            "models": client.models(lora, cfg.lora_strength), "url": comfy.url,
+            "models": client.models(lora, strength), "url": comfy.url,
             "ming_size": list(client.work_size(base.shape[1], base.shape[0])),
-            "lora": lora, "lora_strength": cfg.lora_strength if lora else 0.0,
+            "lora": lora, "lora_strength": strength if lora else 0.0,
         }
         face, note = None, ""
-        if cfg.face_pass:
-            face, note = self._face_pass(client, layers, base, seed, lora)
+        if self.face_pass_on():
+            face, note = self._face_pass(client, layers, base, seed, lora, strength)
         return self.store_split(layers, meta, sent_sha, face, note)
 
+    def face_pass_on(self) -> bool:
+        """顔パスをするか: the project's ``ming.face_pass``, or the preset's default when unset."""
+        cfg = self.project.ming
+        return cfg.face_pass if cfg.face_pass is not None else mingparts.preset_of(cfg.preset).face_pass
+
     def _face_pass(self, client: Any, layers: list[Image.Image], base: np.ndarray, seed: int,
-                   lora: str | None) -> tuple[mingparts.FacePass | None, str]:
+                   lora: str | None, strength: float = 0.0) -> tuple[mingparts.FacePass | None, str]:
         """The face pass (design 4): the face cut out, enlarged, split again into 6 layers.
 
         A failure here (ComfyUI stopped, the run removed …) must not throw away the 5 minute
         first pass: it returns ``(None, reason)`` and the first pass is stored alone."""
         cfg = self.project.ming
         canvas = (self.project.canvas.width, self.project.canvas.height)
-        box = mingparts.face_box(mingparts.canvas_layers_of(layers, canvas))
+        box = mingparts.face_box(mingparts.canvas_layers_of(layers, canvas, cfg.preset))
         if box is None:
             return None, "顔のパーツが見つからないので、顔パスはしませんでした"
         x0, y0, x1, y1 = box.as_tuple()
@@ -397,7 +421,7 @@ class Workspace:
         try:
             face_layers, seconds = client.decompose(
                 crop, mingparts.FACE_PROMPT, seed, tag="face", layers=mingparts.FACE_LAYER_COUNT, size=size,
-                lora=lora, lora_strength=cfg.lora_strength, flatten=cfg.face_pass_backdrop == "white")
+                lora=lora, lora_strength=strength, flatten=cfg.face_pass_backdrop == "white")
         except BackendError as exc:
             return None, f"顔パスは失敗したので、1 回目の結果だけ保存します（{exc}）"
         return mingparts.FacePass(box, size, face_layers, seconds, cfg.face_pass_backdrop), ""
@@ -405,8 +429,10 @@ class Workspace:
     def store_split(self, layers: list[Image.Image], meta: dict[str, Any],
                     sent_base_sha256: str | None = None, face: "mingparts.FacePass | None" = None,
                     face_note: str = "") -> tuple[Image.Image, str]:
-        """Save 11 Ming layers (Ming order) as the current split and set up the slots
-        of ``mingparts.SLOT_TABLE`` (design 1). ``face`` is the face pass, merged in."""
+        """Save the Ming layers (Ming order of the project's preset, unless ``meta`` names one)
+        as the current split and set up the slots of the preset (design 1). ``face`` is the
+        face pass, merged in."""
+        meta = {"preset": self.project.ming.preset, **meta}
         run = mingparts.save_run(self.folder, layers, meta,
                                  (self.project.canvas.width, self.project.canvas.height), sent_base_sha256, face)
         seconds = float(meta.get("seconds") or 0.0)
@@ -418,19 +444,24 @@ class Workspace:
                     + (f"（顎の肌 {fp['mouth_skin_removed']} 画素を除きました）" if fp.get("mouth_skin_removed") else "")
                     if fp else (f"。{face_note}" if face_note else ""))
         swapped = f"。{mingparts.SWAP_NOTE}" if (self.ming() and self.ming().swapped) else ""
-        msg = (f"パーツに分けました（{seconds:.1f} 秒、{mingparts.LAYER_COUNT} レイヤー、背景は使いません）"
+        msg = (f"パーツに分けました（{seconds:.1f} 秒、{mingparts.preset_of(run.preset).layer_count} レイヤー、"
+               "背景は使いません）"
                + (f"。部位を追加: {'・'.join(added)}" if added else "")
                + "".join(f"。{n}" for n in notes) + face_msg + mouth + swapped)
         return Image.open(run.sheet_path()).convert("RGB"), msg
 
     def setup_ming_slots(self) -> tuple[list[str], list[str]]:
-        """Make the slot list follow the Ming parts: add missing table slots, keep
-        every slot that has variants, drop the old empty 表情, and put the slots in
-        table order (others after them). Returns ``(added labels, notes)``."""
+        """Make the slot list follow the Ming parts of the current split's preset: add missing
+        table slots, drop empty table slots of parts this split does not have, keep every slot
+        that has variants, drop the old empty 表情, and put the slots in table order (others
+        after them). Returns ``(added labels, notes)``."""
         p = self.project
+        run = self.ming()
+        table = mingparts.slot_table(run.preset if run is not None else p.ming.preset)
         has = {s.id: any(v.id != "default" for v in s.variants) for s in p.slots}
         added: list[str] = []
         notes: list[str] = []
+        listed = {d.id for d in table}
         if "face" in has and not has["face"]:
             p.slots = [s for s in p.slots if s.id != "face"]
             notes.append("表情は目・眉・口に分かれたので、空の「表情」を外しました")
@@ -442,7 +473,9 @@ class Workspace:
                     notes.append("差分のある「足」は「足（旧）」として塗る方式のまま残しました")
             elif not has["legs"] and legs.label == "足" and all(s.label != "脚" for s in p.slots):
                 legs.label = "脚"
-        for d in mingparts.SLOT_TABLE:
+        # an empty table slot of a part this split does not have (10 レイヤー版: 上着・スカート・脚) goes
+        p.slots = [s for s in p.slots if not (s.id in mingparts.SLOT_DEFS and s.id not in listed and not has[s.id])]
+        for d in table:
             if any(s.id == d.id for s in p.slots):
                 continue
             try:

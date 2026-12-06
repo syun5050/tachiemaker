@@ -1,0 +1,22 @@
+{
+  "_comment": "Ming-Image-0.2 Design-Layer, BF16 model + Tachie LoRA, 10 layers (ComfyUI API format). Same graph as ming_layer_api.json; only the model file differs. Standard nodes only. About 23 GB VRAM, about 8.5 minutes a run (lora-test v3).",
+  "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ming_image_0.2_design_layer_bf16.safetensors", "weight_dtype": "default"}},
+  "42": {"class_type": "ModelSamplingFlux", "inputs": {"model": ["100", 0], "max_shift": 1.15, "base_shift": 0.5, "width": 832, "height": 1216}},
+  "23": {"class_type": "CLIPLoader", "inputs": {"clip_name": "ming_image_0.2_ling_mini_2.0_layer_w4a8.safetensors", "type": "qwen_image", "device": "default"}},
+  "14": {"class_type": "VAELoader", "inputs": {"vae_name": "ming_image_vae_bf16.safetensors"}},
+  "49": {"class_type": "LoadImage", "inputs": {"image": "tachiemaker_base_sft4138.png"}},
+  "74": {"class_type": "ImageScale", "inputs": {"image": ["49", 0], "upscale_method": "bilinear", "width": 832, "height": 1216, "crop": "disabled"}},
+  "57": {"class_type": "TextEncodeMingImageEdit", "inputs": {"clip": ["23", 0], "vae": ["14", 0], "prompt": "Decompose this image into 10 layers ...", "images.image_1": ["74", 0]}},
+  "65": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["57", 0]}},
+  "63": {"class_type": "CFGGuider", "inputs": {"cfg": 2.0, "model": ["42", 0], "positive": ["57", 0], "negative": ["65", 0]}},
+  "66": {"class_type": "EmptyQwenImageLayeredLatentImage", "inputs": {"width": 832, "height": 1216, "layers": 10, "batch_size": 1}},
+  "26": {"class_type": "RandomNoise", "inputs": {"noise_seed": 42}},
+  "18": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+  "21": {"class_type": "BasicScheduler", "inputs": {"model": ["42", 0], "scheduler": "simple", "steps": 12, "denoise": 1.0}},
+  "3": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["26", 0], "guider": ["63", 0], "sampler": ["18", 0], "sigmas": ["21", 0], "latent_image": ["66", 0]}},
+  "69": {"class_type": "LatentCutToBatch", "inputs": {"dim": "t", "slice_size": 1, "samples": ["3", 0]}},
+  "15": {"class_type": "VAEDecode", "inputs": {"samples": ["69", 0], "vae": ["14", 0]}},
+  "75": {"class_type": "ImageFromBatch", "inputs": {"image": ["15", 0], "batch_index": 1, "length": 10}},
+  "16": {"class_type": "SaveImage", "inputs": {"images": ["75", 0], "filename_prefix": "minglayer/run"}},
+  "100": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "ming_tachie_lora_comfyui.safetensors", "strength_model": 1.0}}
+}

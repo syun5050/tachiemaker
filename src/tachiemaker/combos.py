@@ -474,6 +474,13 @@ def check_project(folder, project) -> ProjectCheck:
     h, w = base.shape[:2]
     items.append(CheckItem("基準絵の寸法", (w, h) == (project.canvas.width, project.canvas.height),
                            f"{w}x{h}"))
+    # The checks compare with the cleaned base (parts.load_base). A variant made before the
+    # cleaning still holds the specks outside its mask: those pixels are not counted against it.
+    specks = pt.base_specks(folder)
+    speck_px = pt.speck_mask(folder) if specks else np.zeros((h, w), bool)
+    items.append(CheckItem("土台のゴミ", True,
+                           "掃除しない設定です" if specks is None
+                           else f"土台のゴミ {specks} 画素を消しました" if specks else "土台のゴミはありません"))
     stale = pt.stale_variants(folder)
     items.append(CheckItem("基準絵の差し替え", not stale,
                            ("基準絵を差し替えたので作り直しが必要: " + ", ".join(stale)) if stale
@@ -514,7 +521,9 @@ def check_project(folder, project) -> ProjectCheck:
                            "; ".join(o.describe() for o in overlaps) or "重なりなし"))
 
     bad = [f"{sid}/{vid}" for (sid, vid), m in masks.items()
-           if not cp.outside_identical(fulls[(sid, vid)], base, m)]
+           if not cp.outside_identical(fulls[(sid, vid)], base, m)
+           and not (specks is not None
+                    and cp.outside_identical(fulls[(sid, vid)], base, np.maximum(m, np.where(speck_px, 255, 0).astype(np.uint8))))]
     items.append(CheckItem("マスク外の一致", not bad,
                            "基準絵と違う: " + ", ".join(bad) if bad else f"{len(masks)} 件すべてバイト一致"))
 
@@ -558,21 +567,25 @@ def check_project(folder, project) -> ProjectCheck:
                            ("基準絵の範囲外が変わる組: " + ", ".join(fails[:8])) if fails
                            else "どの組でも範囲外は基準絵と一致"))
     if ming is not None:
-        pieces = mp.part_layers(ming, hollow)
-        stacked = np.zeros_like(hollow)
-        claimed = np.zeros((h, w), dtype=np.int32)
-        for _, _, img in pieces:
-            on = img[:, :, 3] > 0
-            claimed += on
-            stacked[on] = img[on]
-        seen = hollow[:, :, 3] > 0  # fully transparent pixels carry no colour
-        exact = (np.array_equal(stacked[seen], hollow[seen])
-                 and np.array_equal(stacked[:, :, 3], hollow[:, :, 3])
-                 and int(claimed.max(initial=0)) <= 1)
+        from . import sets as st
+
         mouth = "（口はほぼ空なので塗ったマスク）" if ming.meta.get("mouth_almost_empty") else ""
-        items.append(CheckItem("パーツ分け（Ming）", exact,
-                               f"{len(pieces)} 枚に分けて重ねると土台と一致{mouth}" if exact
-                               else "パーツを重ねても土台と一致しません"))
+        seen = hollow[:, :, 3] > 0  # fully transparent pixels carry no colour
+        for layout, name in (("simple", "シンプル"), ("detailed", "細かく")):
+            stack = st.ming_stack(folder, project, hollow, layout) or []
+            pieces = [np.asarray(it.image) for it in stack if it.kind == "pixel" and it.label != mp.UNDERLAY_LABEL]
+            stacked = np.zeros_like(hollow)
+            claimed = np.zeros((h, w), dtype=np.int32)
+            for img in pieces:
+                on = img[:, :, 3] > 0
+                claimed += on
+                stacked[on] = img[on]
+            exact = (np.array_equal(stacked[seen], hollow[seen])
+                     and np.array_equal(stacked[:, :, 3], hollow[:, :, 3])
+                     and int(claimed.max(initial=0)) <= 1)
+            items.append(CheckItem(f"パーツ分け（Ming・{name}）", exact,
+                                   f"{len(pieces)} 枚に分けて重ねると土台と一致{mouth}" if exact
+                                   else "パーツを重ねても土台と一致しません"))
         items.append(CheckItem("パーツの手直し", True, f"{mp.fixed_pixels(ming)} 画素"))
         fp = ming.meta.get("face_pass")
         items.append(CheckItem("顔パス", True,

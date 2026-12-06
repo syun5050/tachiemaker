@@ -18,6 +18,14 @@ from tachiemaker.workspace import Workspace
 
 H, W = 128, 96
 SKIN = (250, 220, 200)
+INT8 = mingparts.PRESETS["int8-11"].parts  # the synthetic splits are 11-layer (int8) ones
+
+
+def as_int8(ws: Workspace) -> Workspace:
+    """These tests use made-up 11-layer splits: the int8-11 preset."""
+    ws.project.ming.preset = "int8-11"
+    ws.save()
+    return ws
 
 
 def _rect(layer, y0, y1, x0, x1, rgb, a=255):
@@ -26,8 +34,8 @@ def _rect(layer, y0, y1, x0, x1, rgb, a=255):
 
 
 def ming_layers(mouth: bool = False) -> list[np.ndarray]:
-    """11 synthetic layers in Ming order (front hair first)."""
-    L = {p.id: np.zeros((H, W, 4), dtype=np.uint8) for p in mingparts.PARTS}
+    """11 synthetic layers in the int8-11 Ming order (front hair first)."""
+    L = {p.id: np.zeros((H, W, 4), dtype=np.uint8) for p in INT8}
     _rect(L["front-hair"], 8, 22, 30, 66, (20, 60, 60))
     for x0 in (38, 52):
         _rect(L["eyes"], 26, 31, x0, x0 + 6, (200, 140, 20))
@@ -44,7 +52,7 @@ def ming_layers(mouth: bool = False) -> list[np.ndarray]:
     _rect(L["legs"], 86, 120, 38, 58, SKIN)
     _rect(L["back-hair"], 6, 60, 26, 70, (10, 40, 40))
     _rect(L["background"], 0, H, 0, W, (255, 255, 255))
-    return [L[p.id] for p in mingparts.PARTS]
+    return [L[p.id] for p in INT8]
 
 
 def base_from(layers: list[np.ndarray]) -> np.ndarray:
@@ -61,7 +69,7 @@ def base_from(layers: list[np.ndarray]) -> np.ndarray:
 
 def make_ws(tmp_path, mouth=False, split=True) -> Workspace:
     layers = ming_layers(mouth)
-    ws = Workspace.create(tmp_path, "ming", W, H)
+    ws = as_int8(Workspace.create(tmp_path, "ming", W, H))
     Image.fromarray(base_from(layers), "RGBA").save(tmp_path / "in.png")
     ws.import_base(tmp_path / "in.png")
     if split:
@@ -135,15 +143,16 @@ def test_faint_edge_pixels_take_the_nearest_part(tmp_path):
     base = compose.to_rgba(Image.open(tmp_path / "base" / "base_rgba.png"))
     base[120, 45] = (240, 210, 190, 40)  # halo just under the legs (rows 86..119), no Ming layer there
     base[121, 45] = (240, 210, 190, 20)  # and one more step out
-    base[2, 2] = (9, 9, 9, 30)  # a lone speck far from everything
+    base[2, 2] = (9, 9, 9, 30)  # a lone speck far from everything: no 「その他」, the nearest part takes it
     pieces = {p: img for p, _, img in mingparts.part_layers(run, base)}
     assert pieces["legs"][120, 45, 3] == 40 and pieces["legs"][121, 45, 3] == 20
-    assert pieces["other"][2, 2, 3] == 30
+    assert "other" not in pieces
+    assert [p for p, img in pieces.items() if img[2, 2, 3]] == ["back-hair"]  # back hair starts at (6, 26)
 
 
 def test_ming_flow_to_parts_psd(tmp_path):
     ws = make_ws(tmp_path)
-    assert [s.id for s in ws.project.slots] == [d.id for d in mingparts.SLOT_TABLE]  # 表情 (empty) dropped
+    assert [s.id for s in ws.project.slots] == [d.id for d in mingparts.slot_table("int8-11")]  # 表情 (empty) dropped
     assert ws.project.slot("eyes").variants[0].label == "通常"
     res = ws.redraw("eyes", None, "笑い", seed=1)
     assert json.loads((tmp_path / "jobs" / res.job_id / "job.json").read_text("utf-8"))["mask_source"] == "ming"
@@ -160,19 +169,22 @@ def test_ming_flow_to_parts_psd(tmp_path):
     assert compose.outside_identical(full, base, eye_mask)
     report = ws.run_check()
     assert report.ok, [(i.name, i.detail) for i in report.failed()]
-    assert any(i.name == "パーツ分け（Ming）" for i in report.items)
+    assert any(i.name == "パーツ分け（Ming・シンプル）" and i.ok for i in report.items)
+    assert any(i.name == "パーツ分け（Ming・細かく）" and i.ok for i in report.items)
     result = ws.export()
     rec = result.record
     assert rec["layout"] == "ming-parts" and max(rec["max_rgb_diff"].values()) <= 1
     assert rec["combo_count"] == 2 * 2 * 2
     psd = PSDImage.open(result.set_dir / "character.psd")
     top = [l.name for l in psd]  # bottom to top
-    assert top[0] == "後ろ髪" and top[-1] == "前髪"
+    assert top[0] == "体" and top[-1] == "前髪"  # シンプル: 後ろ髪・脚・スカート・上着 are one 「体」
+    for gone in ("後ろ髪", "脚", "スカート", "上着", "その他"):
+        assert gone not in top
     groups = {l.name: [c.name for c in l] for l in psd if l.is_group()}
     assert set(groups) == {"目", "口", "右腕"}  # only used slots get a folder (R2.1)
-    assert "眉" in top and not psd[top.index("眉")].is_group()  # unused: the part, one layer
+    assert "眉" not in top  # unused and under 1 % of the character: inside 「頭」 (シンプル)
     assert sorted(groups["目"]) == sorted(["通常", "笑い"])
-    assert top.index("目") > top.index("頭") > top.index("右腕") > top.index("上着") > top.index("スカート")
+    assert top.index("目") > top.index("頭") > top.index("右腕") > top.index("体")
 
 
 def test_without_ming_nothing_changes(tmp_path):

@@ -5,7 +5,9 @@ The bundled ``workflows/ming_layer_api.json`` is the checked workflow as it is
 picture (node 49), the prompt (node 57) and the seed (node 26). Keys starting
 with ``_`` (the workflow's comment) are not sent.
 
-Output: SaveImage node 16 gets 11 RGBA layers in Ming order (front hair first).
+Output: SaveImage node 16 gets the layers in Ming order (front-most first): 11 with the
+bundled int8 workflow, 10 with ``ming_layer_bf16_api.json`` (BF16 model + Tachie LoRA;
+same graph, only the model file differs). ``mingparts.PRESETS`` says which one is used.
 
 The same graph also serves the face pass (6 layers, any size: the table's
 ``layers`` and ``length`` rows) and a Ming LoRA (node 100 between the model and
@@ -52,7 +54,10 @@ class MingLayerClient:
         self.comfy = comfy
         self.path = Path(workflow) if workflow else bundled_path(MING_WORKFLOW)
         self.graph = load_ming_workflow(self.path)
-        self.inj = Injection.from_table(comfy.table, MING_WORKFLOW, self.graph)
+        # a bundled workflow has its own row; another file uses the row of the checked one
+        rows = comfy.table.get("workflows", comfy.table)
+        self.inj = Injection.from_table(comfy.table, self.path.name if self.path.name in rows else MING_WORKFLOW,
+                                        self.graph)
         self.timeout_s = timeout_s
         self.workflow_sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
 
@@ -129,7 +134,7 @@ class MingLayerClient:
                 name = node.get("inputs", {}).get(field)
                 choices = _choices(info[cls], field)
                 if isinstance(name, str) and choices is not None and name not in choices:
-                    problems.append(f"models/{folder} に {name} がありません")
+                    problems.append(f"{name} が見つかりません（models/{folder} にありません）")
         if problems:
             raise BackendError("ComfyUI で Ming を使えません: " + "; ".join(problems))
 
