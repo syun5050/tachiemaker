@@ -486,7 +486,9 @@ class Workspace:
         return slot_id in self.project.slot_pose
 
     def set_slot_pose(self, slot_id: str, on: bool) -> None:
-        """「ポーズを変える（範囲を広げる）」 of an arm: its range becomes the whole movable box."""
+        """「ポーズを変える（範囲を広げる）」 of an arm: the redraw may repaint the movable box (not the
+        face or the front hair); the PSD still cuts out the arm shape only, and the new arm is
+        laid over the clothes."""
         if not self.is_arm(slot_id):
             raise parts.PartsError("「ポーズを変える」は Ming で分けた腕だけで使えます")
         pose = set(self.project.slot_pose)
@@ -525,6 +527,14 @@ class Workspace:
             n = int((w > 0).sum())
             note = (f"Ming のパーツから作った範囲: {n} 画素" + ("（塗り足しを含む）" if add else "")
                     if n else "Ming のパーツが空なので、範囲を塗ってください")
+            if n and self.is_arm(slot_id) and self.slot_pose(slot_id):
+                try:  # ポーズを変える: show what the redraw may repaint (the box without the face)
+                    rm = parts.redraw_mask(self.folder, self.project, slot_id, None)
+                    w = np.maximum(w, rm.mask.astype(np.float64) / 255.0)
+                    note += (f"。ポーズを変える: 描き直してよい所 {int((w > 0).sum())} 画素"
+                             "（顔・前髪は除く。PSD では腕の形の所だけ抜き、新しい腕は服の上に重ねます）")
+                except parts.PartsError as exc:
+                    note += f"。{exc}"
         run = self.ming()
         if run is not None and run.swapped and slot_id in ("eyes", "eyebrows"):
             note += f"。{mingparts.SWAP_NOTE}"
@@ -584,16 +594,12 @@ class Workspace:
         ranges = parts.slot_ranges(self.folder, self.project)
         compose.require_no_overlap(ranges)
         hollow = compose.hollow_base(base, ranges)
-        layers = {}
         for s in self.project.slots:
-            vid = selection.get(s.id, "default")
-            s.variant(vid)  # raises KeyError for an unknown variant
-            if vid == "default":
-                layers[s.id] = compose.default_layer(base, ranges[s.id])
-            else:
-                full = compose.to_rgba(Image.open(parts.variant_dir(self.folder, s.id, vid) / "full.png"))
-                layers[s.id] = compose.make_layer(full, ranges[s.id])
-        out = compose.compose_combination(hollow, ranges, layers)
+            s.variant(selection.get(s.id, "default"))  # raises KeyError for an unknown variant
+        every, _ = parts.variant_layers(self.folder, self.project, ranges, base, only=selection)
+        layers = {s.id: every[s.id][selection.get(s.id, "default")] for s in self.project.slots}
+        on_top = [s.id for s in self.project.slots if parts.is_on_top(s.id)]
+        out = compose.compose_combination(hollow, ranges, layers, on_top)
         return on_background(compose.to_image(out), background)
 
     def run_check(self) -> combos.ProjectCheck:

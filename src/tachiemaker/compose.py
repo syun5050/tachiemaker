@@ -208,23 +208,48 @@ def default_layer(base: Array, range_s: Array) -> Array:
     return make_layer(base, range_s)
 
 
+def over(dst: Array, src: Array) -> Array:
+    """``src`` laid over ``dst`` ("normal" blending, straight RGBA, like the PSD)."""
+    sa = src[:, :, 3:4].astype(np.float64) / 255.0
+    da = dst[:, :, 3:4].astype(np.float64) / 255.0
+    a = sa + da * (1.0 - sa)
+    num = src[:, :, :3].astype(np.float64) * sa + dst[:, :, :3].astype(np.float64) * da * (1.0 - sa)
+    color = np.divide(num, a, out=np.zeros_like(num), where=a > 0)
+    out = np.rint(np.clip(np.concatenate([color, a * 255.0], axis=2), 0, 255)).astype(np.uint8)
+    return np.where((src[:, :, 3] > 0)[:, :, None], out, dst).astype(np.uint8)
+
+
 def compose_combination(
     hollow: Array,
     ranges: Mapping[str, Array],
     layers: Mapping[str, Array],
+    on_top: Sequence[str] = (),
 ) -> Array:
     """One combination: hollowed base plus one layer per slot.
 
     Ranges never overlap, so each slot simply owns its pixels; the result is
     exact (no rounding) and independent of slot order.
+
+    ``on_top`` slots (the arms) may also hold pixels outside their range (a raised arm
+    in front of the clothes). They go last: inside their range they replace, outside
+    they are laid over what is there, as in the PSD.
     """
     require_no_overlap(ranges)
     out = to_rgba(hollow)
     for slot_id, layer in layers.items():
         if slot_id not in ranges:
             raise KeyError(f"範囲のないスロット: {slot_id}")
+        if slot_id in on_top:
+            continue
         r = ranges[slot_id]
         out = np.where(r[:, :, None], layer, out).astype(np.uint8)
+    for slot_id in on_top:
+        if slot_id not in layers:
+            continue
+        r, layer = ranges[slot_id], to_rgba(layers[slot_id])
+        out = np.where(r[:, :, None], layer, out).astype(np.uint8)
+        outside = np.where(r[:, :, None], np.uint8(0), layer).astype(np.uint8)
+        out = over(out, outside)
     return out
 
 

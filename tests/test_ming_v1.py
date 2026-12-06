@@ -172,7 +172,7 @@ def test_ming_flow_to_parts_psd(tmp_path):
     assert set(groups) == {"目", "口", "右腕"}  # only used slots get a folder (R2.1)
     assert "眉" in top and not psd[top.index("眉")].is_group()  # unused: the part, one layer
     assert sorted(groups["目"]) == sorted(["通常", "笑い"])
-    assert top.index("目") > top.index("頭") > top.index("上着") > top.index("右腕") > top.index("スカート")
+    assert top.index("目") > top.index("頭") > top.index("右腕") > top.index("上着") > top.index("スカート")
 
 
 def test_without_ming_nothing_changes(tmp_path):

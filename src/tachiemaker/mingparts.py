@@ -967,8 +967,28 @@ def pose_box(run: MingRun, slot_id: str) -> np.ndarray:
     return rows[:, None] & arm_sides(run)[ARM_SLOTS[slot_id]]
 
 
+POSE_KEEP_PARTS: tuple[str, ...] = ("head", "eyes", "eyebrows", "mouth", "front-hair")  # never redrawn for a pose
+
+
+def pose_mask(run: MingRun, base_alpha: np.ndarray, slot_id: str, feather_px: float,
+              keep_out: np.ndarray | None = None) -> np.ndarray:
+    """What a pose redraw of an arm may repaint (uint8): the movable box (``pose_box``)
+    without the face skin, 目・眉・口 and the front hair (their Ming owners, also where
+    the front hair covers a brow) and without ``keep_out`` (the ranges of the slots that
+    sit above the arms). The clothes, back hair and legs stay in: the new arm comes in
+    front of them. This is only the paste-back mask; the PSD cuts out the arm shape alone."""
+    own = owners(run, base_alpha)
+    keep = np.isin(own, [PART_INDEX[p] for p in POSE_KEEP_PARTS])
+    for pid in ("eyes", "eyebrows", "front-hair"):
+        keep |= visible_shares(run)[PART_INDEX[pid]] >= FULL_AT
+    if keep_out is not None:
+        keep |= keep_out
+    box = pose_box(run, slot_id) & ~keep
+    return compose.inner_feather(np.where(box, 255, 0).astype(np.uint8), feather_px)
+
+
 def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float,
-               pose: Sequence[str] = ()) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+               ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """``(wants, shapes)``: each Ming slot's range weights before other slots are
     taken into account (uint8), and its 形 (bool). ``grows`` are pixels at this width."""
     def g(sid: str) -> int:
@@ -999,10 +1019,9 @@ def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], f
         if d.id in wants or d.how in ("paint", "eyes", "eyebrows", "mouth"):
             continue
         if d.how == "arm":
-            m = arm_masks(run, feather_px, g(d.id)).get(d.id)  # cached per growth
-            if d.id in pose:  # ポーズを変える: the whole box is a candidate (resolve_ranges trims it)
-                box = compose.inner_feather(np.where(pose_box(run, d.id), 255, 0).astype(np.uint8), feather_px)
-                m = box if m is None else np.maximum(m, box)
+            # cached per growth. ポーズを変える does not widen the range: the PSD cuts out the
+            # arm shape only and the new arm is laid over the clothes (parts.layer_extent)
+            m = arm_masks(run, feather_px, g(d.id)).get(d.id)
             if m is not None:
                 wants[d.id] = m
             continue
@@ -1079,13 +1098,12 @@ def resolve_ranges(wants: Mapping[str, np.ndarray], shapes: Mapping[str, np.ndar
 
 
 def ming_ranges(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float,
-                used: Sequence[str], pose: Sequence[str] = ()) -> dict[str, np.ndarray]:
-    """Range weights (uint8) of the used slots Ming makes. ``pose``: arm slots with the
-    movable box switched on."""
+                used: Sequence[str]) -> dict[str, np.ndarray]:
+    """Range weights (uint8) of the used slots Ming makes (what the PSD cuts out)."""
     used = [s for s in used if makes_range(run, s)]
     if not used:
         return {}
-    wants, shapes = slot_wants(run, base_alpha, grows, feather_px, pose)
+    wants, shapes = slot_wants(run, base_alpha, grows, feather_px)
     return resolve_ranges(wants, shapes, used)
 
 
@@ -1155,7 +1173,10 @@ def part_layers(run: MingRun, hollow: np.ndarray) -> list[tuple[str, str, np.nda
     def cut(where: np.ndarray) -> np.ndarray:
         return np.where(where[:, :, None], hollow, np.uint8(0)).astype(np.uint8)
 
-    for k in reversed(range(len(KEPT))):
+    order = list(reversed(range(len(KEPT))))
+    order.remove(PART_INDEX["arms"])  # the arms go above the topwear (a raised arm is in front of it),
+    order.insert(order.index(PART_INDEX["topwear"]) + 1, PART_INDEX["arms"])  # still under the head
+    for k in order:
         p = KEPT[k]
         if p.id == "arms":  # one layer per arm (KEPT stays 10: the split comes after owners)
             sides = arm_sides(run)
@@ -1179,34 +1200,61 @@ def skin_underlay(run: MingRun, base: np.ndarray, target: np.ndarray) -> np.ndar
     opaque (alpha 255) and the front hair does not own the pixel, with the colour of the skin
     around it. The colour of the 頭 pixels outside the target is spread inward one pixel ring
     at a time, each new pixel taking the mean of its known 4-neighbours (numpy only).
+    Range pixels the front hair owns (a brow seen through the bangs), and any the skin does not
+    reach, are then filled the same way from the front hair outside the range.
 
-    A pixel the skin does not reach stays transparent. Under the default layers (the base
+    A pixel neither reaches stays transparent. Under the default layers (the base
     itself) the underlay is never seen, so the picture with every default is the base."""
     base = compose.to_rgba(base)
     h, w = base.shape[:2]
     own = owners(run, base[:, :, 3])
     opaque = base[:, :, 3] == 255
-    target = target & opaque & (own != PART_INDEX["front-hair"])
+    hair = own == PART_INDEX["front-hair"]
+    whole = target & opaque
+    target = whole & ~hair
     out = np.zeros((h, w, 4), np.uint8)
-    if not target.any():
+    if not whole.any():
         return out
-    ys, xs = np.nonzero(target)
+    ys, xs = np.nonzero(whole)
     y0, y1 = max(0, ys.min() - UNDERLAY_REACH), min(h, ys.max() + 1 + UNDERLAY_REACH)
     x0, x1 = max(0, xs.min() - UNDERLAY_REACH), min(w, xs.max() + 1 + UNDERLAY_REACH)
     tgt = target[y0:y1, x0:x1]
-    seed = (own[y0:y1, x0:x1] == PART_INDEX["head"]) & opaque[y0:y1, x0:x1] & ~tgt
-    if not seed.any():  # no skin around: any opaque pixel that is not hair
-        seed = opaque[y0:y1, x0:x1] & ~tgt & (own[y0:y1, x0:x1] != PART_INDEX["front-hair"])
-    if seed.any():  # skin colour only: not the dark outline pixels the 頭 part also holds
-        rgb = base[y0:y1, x0:x1, :3].astype(np.float64)
-        luma = rgb @ np.array([0.299, 0.587, 0.114])
-        light = seed & (luma >= np.median(luma[seed]))  # the lighter half: skin, not outlines or hair shade
-        dist = np.sqrt(((rgb - np.median(rgb[light], axis=0)) ** 2).sum(axis=2))
-        near = seed & (dist <= UNDERLAY_SKIN_DIST)
-        seed = near if near.any() else seed
+    rgb = base[y0:y1, x0:x1, :3].astype(np.float64)
+    part = out[y0:y1, x0:x1]
+    if tgt.any():
+        seed = (own[y0:y1, x0:x1] == PART_INDEX["head"]) & opaque[y0:y1, x0:x1] & ~tgt
+        if not seed.any():  # no skin around: any opaque pixel that is not hair
+            seed = opaque[y0:y1, x0:x1] & ~tgt & ~hair[y0:y1, x0:x1]
+        if seed.any():  # skin colour only: not the dark outline pixels the 頭 part also holds
+            luma = rgb @ np.array([0.299, 0.587, 0.114])
+            light = seed & (luma >= np.median(luma[seed]))  # the lighter half: skin, not outlines or hair shade
+            dist = np.sqrt(((rgb - np.median(rgb[light], axis=0)) ** 2).sum(axis=2))
+            near = seed & (dist <= UNDERLAY_SKIN_DIST)
+            seed = near if near.any() else seed
+        color, filled = _spread_colour(rgb, seed, tgt)
+        part[filled, :3] = np.rint(color[filled]).astype(np.uint8)
+        part[filled, 3] = 255
+    # The front hair inside the range (it covers a brow, ...): the range is cut out of the
+    # base, so with the 目・眉・口 layers off it would be a hole. It is filled from the front
+    # hair around it (outside the range), the same way; also any range pixel the skin did not reach.
+    rest = whole[y0:y1, x0:x1] & (part[:, :, 3] == 0)
+    if rest.any():
+        seed = hair[y0:y1, x0:x1] & opaque[y0:y1, x0:x1] & ~whole[y0:y1, x0:x1]
+        color, filled = _spread_colour(rgb, seed, rest)
+        part[filled, :3] = np.rint(color[filled]).astype(np.uint8)
+        part[filled, 3] = 255
+    return out
+
+
+def _spread_colour(rgb: np.ndarray, seed: np.ndarray, todo: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Spread the colour of ``seed`` into ``todo`` one pixel ring at a time (at most
+    ``UNDERLAY_REACH`` rings), each new pixel taking the mean of its known 4-neighbours.
+    Returns ``(colour, filled)``; ``filled`` is the part of ``todo`` that was reached."""
     known = seed.copy()
-    color = np.where(known[:, :, None], base[y0:y1, x0:x1, :3].astype(np.float64), 0.0)
-    todo = tgt.copy()
+    color = np.where(known[:, :, None], rgb, 0.0)
+    todo = todo.copy()
+    if not known.any():
+        return color, np.zeros(todo.shape, dtype=bool)
     for _ in range(UNDERLAY_REACH):
         if not (todo & ~known).any():
             break
@@ -1225,11 +1273,7 @@ def skin_underlay(run: MingRun, base: np.ndarray, target: np.ndarray) -> np.ndar
             break
         color[new] = total[new] / count[new][:, None]
         known |= new
-    filled = tgt & known
-    part = out[y0:y1, x0:x1]
-    part[filled, :3] = np.rint(color[filled]).astype(np.uint8)
-    part[filled, 3] = 255
-    return out
+    return color, todo & known
 
 
 # -- 色分け表示 (R3.4) ------------------------------------------------------------------

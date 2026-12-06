@@ -26,7 +26,7 @@ from .compose import OverlapError
 from .parts import PartsError
 from .project import PROJECT_FILE
 from .sets import ExportError
-from . import mingparts
+from . import mingparts, parts
 from .mingparts import default_prompt as default_ming_prompt
 from .workspace import BACKGROUNDS, NeedsConfirm, Workspace, mask_from_editor, on_background
 
@@ -378,7 +378,13 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     pose_cb = gr.Checkbox(
                         value=False, label="ポーズを変える（範囲を広げる）",
                         info="腕を上げる・腰に当てるなど、腕が今ない所に描くときにオン。頭の上端〜スカートの下端、"
-                             "絵の端〜体の中心線の箱が範囲になります（使っている他の部位の形は除く）",
+                             "絵の端〜体の中心線の箱の中を描き直します（顔・目・眉・口・前髪は除く）。"
+                             "PSD では元の腕の所だけ抜き、新しい腕は服の上に重ねます",
+                        visible=(bool(ws.has_base() and ws.is_arm(ws.project.slots[0].id))))
+                    arm_pose = gr.Dropdown(
+                        choices=[(label, pid) for pid, (label, _) in parts.ARM_POSES.items()], value=None,
+                        label="腕のポーズ（指示文の下書きを入れる）",
+                        info="選ぶと英語の指示文が入ります。書き換えてもかまいません",
                         visible=(bool(ws.has_base() and ws.is_arm(ws.project.slots[0].id))))
                     prompt = gr.Textbox(label="指示文", placeholder="例: 右腕を上げる / 笑顔にする", lines=2)
                     with gr.Row():
@@ -464,6 +470,16 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     return gr.update(visible=False)
                 return gr.update(visible=ws.is_arm(slot_id), value=ws.slot_pose(slot_id))
 
+            def do_arm_pose_select(slot_id):
+                if not slot_id or not ws.has_base():
+                    return gr.update(visible=False, value=None)
+                return gr.update(visible=ws.is_arm(slot_id), value=None)
+
+            def do_arm_pose(slot_id, pose):
+                if not pose or slot_id not in mingparts.ARM_SLOTS:
+                    return gr.update()
+                return gr.update(value=parts.arm_prompt(slot_id, pose))
+
             def do_pose(slot_id, on):
                 try:
                     ws.set_slot_pose(slot_id, bool(on))
@@ -520,6 +536,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
             slot_dd.change(do_slot_select, slot_dd, select_outputs)
             grow_slider.release(do_grow, [slot_dd, grow_slider], [range_img, status])
             slot_dd.change(do_pose_select, slot_dd, pose_cb)
+            slot_dd.change(do_arm_pose_select, slot_dd, arm_pose)
+            arm_pose.input(do_arm_pose, [slot_dd, arm_pose], prompt)
             pose_cb.input(do_pose, [slot_dd, pose_cb], [range_img, status])
             adopted.then(do_slot_marks, slot_dd, slot_dd)
             slot_added.then(do_slot_select, slot_dd, select_outputs)

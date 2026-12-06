@@ -440,8 +440,7 @@ def painted_additions(folder: str | Path, project: Project, slot_id: str) -> lis
 def ming_weights(folder: str | Path, project: Project, run: mingparts.MingRun, base: np.ndarray,
                  used: list[str]) -> dict[str, np.ndarray]:
     ids = [s for s in used if ming_makes(folder, project, run, s)]
-    return mingparts.ming_ranges(run, base[:, :, 3], grows(project, base.shape[1]), project.feather_px, ids,
-                                 project.slot_pose)
+    return mingparts.ming_ranges(run, base[:, :, 3], grows(project, base.shape[1]), project.feather_px, ids)
 
 
 def slot_ranges(folder: str | Path, project: Project, redrawing: str | None = None,
@@ -503,6 +502,12 @@ def redraw_mask(folder: str | Path, project: Project, slot_id: str,
         raise PartsError(f"「{project.slot(slot_id).label}」の範囲が {names} の範囲とぶつかります"
                          f"（{sum(o.pixels for o in hits)} 画素）。塗り足した所を減らしてください")
     note = "Ming のパーツの形から範囲を作りました" + ("（塗った範囲も足しました）" if painted is not None else "")
+    if slot_id in mingparts.ARM_SLOTS and slot_id in project.slot_pose:
+        # ポーズを変える: MOSS may repaint the box (not the face or the front hair, nor a slot
+        # above the arms); the PSD still cuts out the arm shape only (layer_extent)
+        box = mingparts.pose_mask(run, base[:, :, 3], slot_id, project.feather_px, above_arm(ranges, slot_id))
+        m = np.maximum(m, box)
+        note += "（ポーズを変える: 顔と前髪を除いた箱の中を描き直します）"
     return mingparts.RedrawMask(m, "ming", note, painted)
 
 
@@ -526,12 +531,123 @@ def _variant_files(folder: str | Path, project: Project):
                 continue
 
 
+# -- arms laid over the clothes ---------------------------------------------------------
+# An arm variant is a layer ON TOP: the PSD cuts out only the arm shape (its range), and the
+# variant layer also holds what the redraw changed around it (a raised arm in front of the
+# topwear). These slots sit under the arms in the PSD, so an arm layer may cover them.
+ARM_BELOW: tuple[str, ...] = ("topwear", "bottomwear", "legs", "back-hair")
+ARM_CHANGE_GROW = 3  # changed pixels are grown this much (inside the mask) to close small holes
+# 腕のポーズ: the English instruction draft. {side} is the side of the PICTURE the arm is on
+# (右腕 = the left side of the picture, split_arms).
+ARM_POSES: dict[str, tuple[str, str]] = {
+    "up": ("上げる", "Raise the arm on the {side} side of the image up beside her head, hand above the "
+                    "shoulder. Keep the face, hair, clothes, the other arm and the white background unchanged."),
+    "hip": ("腰に手", "Bend the arm on the {side} side of the image and put the hand on her hip, elbow "
+                     "pointing outward. Keep the face, hair, clothes, the other arm and the white background "
+                     "unchanged."),
+    "down": ("下ろす", "Lower the arm on the {side} side of the image straight down along her body, hand "
+                      "relaxed beside the thigh. Keep the face, hair, clothes, the other arm and the white "
+                      "background unchanged."),
+}
+
+
+def arm_prompt(slot_id: str, pose: str) -> str:
+    """The English draft for 腕のポーズ ``pose`` of ``slot_id`` (右腕 -> the left side of the picture)."""
+    side = "left" if mingparts.ARM_SLOTS[slot_id] == "right" else "right"
+    return ARM_POSES[pose][1].format(side=side)
+
+
+def above_arm(ranges: dict[str, np.ndarray], slot_id: str) -> np.ndarray:
+    """Pixels of the ranges an arm layer must never cover: every other slot except ``ARM_BELOW``
+    (目・眉・口・前髪・顔・小物 and the other arm)."""
+    out = np.zeros(next(iter(ranges.values())).shape, dtype=bool) if ranges else None
+    for sid, r in ranges.items():
+        if sid != slot_id and sid not in ARM_BELOW:
+            out |= r
+    return out
+
+
+def layer_extent(base: np.ndarray, full: np.ndarray, mask: np.ndarray, range_s: np.ndarray,
+                 above: np.ndarray | None) -> np.ndarray:
+    """Where an arm variant's layer holds pixels (bool): its range (where the old arm was cut
+    out) and, inside its redraw mask, what the redraw changed (``EDGE_STEP``), grown by
+    ``ARM_CHANGE_GROW`` to close small holes, without ``above``."""
+    changed = np.abs(full.astype(np.int16) - base.astype(np.int16)).max(axis=2) >= EDGE_STEP
+    inside = mask > 0
+    grown = mingparts._dilate(changed & inside, ARM_CHANGE_GROW) & inside
+    if above is not None:
+        grown &= ~above
+    return range_s | grown
+
+
+def is_on_top(slot_id: str) -> bool:
+    return slot_id in mingparts.ARM_SLOTS
+
+
+def variant_layers(folder: str | Path, project: Project, ranges: dict[str, np.ndarray],
+                   base: np.ndarray, fulls: dict[tuple[str, str], np.ndarray] | None = None,
+                   masks: dict[tuple[str, str], np.ndarray] | None = None,
+                   only: dict[str, str] | None = None,
+                   ) -> tuple[dict[str, dict[str, np.ndarray]], dict[tuple[str, str], np.ndarray]]:
+    """Every slot's layers ``{slot: {variant: rgba}}`` and the extents ``{(slot, variant): bool}``
+    (``only``: just the chosen variant of each slot, 「基準絵のまま」 when missing).
+
+    「基準絵のまま」 and every slot but the arms: the picture inside the range. An arm variant:
+    ``layer_extent`` of its full picture (laid over the clothes)."""
+    layers: dict[str, dict[str, np.ndarray]] = {}
+    extents: dict[tuple[str, str], np.ndarray] = {}
+    for s in project.slots:
+        r = ranges[s.id]
+        layers[s.id] = {}
+        for v in s.variants:
+            if only is not None and v.id != only.get(s.id, "default"):
+                continue
+            if v.id == "default":
+                layers[s.id][v.id] = compose.default_layer(base, r)
+                extents[(s.id, v.id)] = r
+                continue
+            vdir = variant_dir(folder, s.id, v.id)
+            full = (fulls or {}).get((s.id, v.id))
+            if full is None:
+                full = compose.to_rgba(Image.open(vdir / "full.png"))
+            ext = r
+            if is_on_top(s.id):
+                mask = (masks or {}).get((s.id, v.id))
+                if mask is None:
+                    mask = compose.to_mask(Image.open(vdir / "mask.png"))
+                ext = layer_extent(base, full, mask, r, above_arm(ranges, s.id))
+            layers[s.id][v.id] = compose.make_layer(full, ext)
+            extents[(s.id, v.id)] = ext
+    return layers, extents
+
+
+def extent_overlaps(project: Project, extents: dict[tuple[str, str], np.ndarray]) -> list[compose.Overlap]:
+    """Arm layers that would cover each other (右腕 and 左腕): every pair of their variants."""
+    arms = [s for s in project.slots if is_on_top(s.id)]
+    found: list[compose.Overlap] = []
+    for i, a in enumerate(arms):
+        for b in arms[i + 1:]:
+            for va in a.variants:
+                for vb in b.variants:
+                    for o in compose.find_overlaps({f"{a.id}/{va.id}": extents[(a.id, va.id)],
+                                                    f"{b.id}/{vb.id}": extents[(b.id, vb.id)]}):
+                        found.append(o)
+    return found
+
+
 def cut_variants(folder: str | Path, project: Project, ranges: dict[str, np.ndarray]) -> list[str]:
-    """Variants whose mask has CLIP_SHARE or more outside the export range (the PSD layer cuts them)."""
+    """Variants whose mask has CLIP_SHARE or more outside the export range (the PSD layer cuts them).
+    An arm is laid over the clothes: only what its redraw changed and its layer leaves out counts."""
     out = []
-    for sid, v, mask, _ in _variant_files(folder, project):
+    base = load_base(folder)
+    for sid, v, mask, full in _variant_files(folder, project):
         n = int(mask.sum())
-        lost = int((mask & ~ranges[sid]).sum())
+        if is_on_top(sid):
+            ext = layer_extent(base, full, mask, ranges[sid], above_arm(ranges, sid))
+            changed = np.abs(full.astype(np.int16) - base.astype(np.int16)).max(axis=2) >= EDGE_STEP
+            lost = int((mask & changed & ~ext).sum())
+        else:
+            lost = int((mask & ~ranges[sid]).sum())
         if n and lost >= CLIP_SHARE * n:
             out.append(f"{project.slot(sid).label} の差分 {v.label} は書き出しで切れます（{lost} 画素）")
     return out
@@ -575,14 +691,11 @@ def rebuild_layers(folder: str | Path, project: Project) -> dict[str, np.ndarray
     ranges = slot_ranges(folder, project)
     compose.require_no_overlap(ranges)
     base = load_base(folder)
+    layers, extents = variant_layers(folder, project, ranges, base)
+    over = extent_overlaps(project, extents)
+    if over:
+        raise compose.OverlapError(over)
     for s in project.slots:
-        r = ranges[s.id]
         for v in s.variants:
-            vdir = variant_dir(folder, s.id, v.id)
-            if v.id == "default":
-                layer = compose.default_layer(base, r)
-            else:
-                full = compose.to_rgba(Image.open(vdir / "full.png"))
-                layer = compose.make_layer(full, r)
-            _save_png(compose.to_image(layer), vdir / "layer.png")
+            _save_png(compose.to_image(layers[s.id][v.id]), variant_dir(folder, s.id, v.id) / "layer.png")
     return ranges

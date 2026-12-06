@@ -126,7 +126,7 @@ def test_eye_folder_off_leaves_skin_and_all_default_is_the_base(tmp_path):
     assert (off[26:31, 38:44, :3] == SKIN).all() and (off[26:31, 38:44, 3] == 255).all()
 
 
-def test_arm_pose_box_widens_the_range_and_leaves_used_shapes_alone(tmp_path):
+def test_arm_pose_redraws_the_box_without_the_face_but_cuts_out_the_arm_only(tmp_path):
     ws = make_ws(tmp_path, mouth=True)
     _use(ws, "topwear")
     _use(ws, "right-arm")
@@ -134,19 +134,96 @@ def test_arm_pose_box_widens_the_range_and_leaves_used_shapes_alone(tmp_path):
     assert not off[60, 4]
     ws.set_slot_pose("right-arm", True)
     on = parts.slot_ranges(tmp_path, ws.project)
+    assert np.array_equal(on["right-arm"], off)  # the PSD still cuts out the arm shape only
+    m = ws.redraw_mask("right-arm", None).mask > 0  # what MOSS may repaint
     run = ws.ming()
     head_top = int(np.nonzero((run.layers["head"][:, :, 3] >= 128).any(axis=1))[0].min())
     skirt_bottom = int(np.nonzero((run.layers["bottomwear"][:, :, 3] >= 128).any(axis=1))[0].max())
-    assert on["right-arm"][60, 4] and on["right-arm"][head_top + 1, 4] and on["right-arm"][skirt_bottom, 4]
-    assert not on["right-arm"][skirt_bottom + 2, 4] and not on["right-arm"][head_top - 1, 4]
-    assert not on["right-arm"][60, 80]  # the other arm's side
-    shapes = mingparts.slot_shapes(run, parts.load_base(tmp_path)[:, :, 3])
-    assert not (on["right-arm"] & shapes["topwear"]).any()
-    assert not (on["right-arm"] & on["topwear"]).any()
-    assert compose.find_overlaps(on) == []
-    assert (off & ~on["right-arm"]).sum() == 0  # the box holds the old range
+    assert m[60, 4] and m[head_top + 1, 4] and m[skirt_bottom, 4]
+    assert not m[skirt_bottom + 2, 4] and not m[head_top - 1, 4]
+    assert not m[60, 80]  # the other arm's side
+    assert m[50, 32] and m[75, 32]  # the topwear and the skirt may be repainted (the arm comes in front)
+    assert not m[12, 32] and not m[30, 36] and not m[20, 40]  # never the front hair, the face skin, the brow
+    assert (off & ~m).sum() == 0  # the box holds the old range
     ws.set_slot_pose("right-arm", False)
     assert np.array_equal(parts.slot_ranges(tmp_path, ws.project)["right-arm"], off)
+
+
+def _part_pixels(spec) -> dict[str, int]:
+    return {it.label: int((np.asarray(it.image)[:, :, 3] >= 128).sum()) for it in spec.stack if it.kind == "pixel"}
+
+
+def test_pose_arms_keep_topwear_skirt_and_front_hair_in_the_psd_and_sit_above_the_topwear(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    base = parts.load_base(tmp_path)
+    own = mingparts.owners(ws.ming(), base[:, :, 3])
+    whole = {p.label: int(((own == mingparts.PART_INDEX[p.id]) & (base[:, :, 3] >= 128)).sum())
+             for p in mingparts.KEPT if p.id in ("topwear", "bottomwear", "front-hair")}
+    for sid in ("right-arm", "left-arm"):
+        ws.set_slot_pose(sid, True)
+        _use(ws, sid)
+    _use(ws, "eyebrows")
+    ranges = parts.slot_ranges(tmp_path, ws.project)
+    spec = sets.build_export_spec(tmp_path, ws.project)
+    got = _part_pixels(spec)
+    arms = ranges["right-arm"] | ranges["left-arm"]
+    for label, n in whole.items():
+        pid = next(p.id for p in mingparts.KEPT if p.label == label)
+        taken = int(((own == mingparts.PART_INDEX[pid]) & arms).sum())  # only the arm shape may take pixels
+        hair_brow = int(((own == mingparts.PART_INDEX[pid]) & ranges["eyebrows"]).sum())
+        assert n > 0 and got[label] >= n - taken - hair_brow and got[label] > 0.8 * n, label
+    names = [(it.kind, it.label) for it in spec.stack]
+    for sid in ("right-arm", "left-arm"):  # the arm folders: above the topwear, below the head
+        assert names.index(("pixel", "上着")) < names.index(("slot", sid)) < names.index(("pixel", "頭"))
+    layer = np.asarray(next(v.image for s in spec.slots if s.id == "right-arm" for v in s.variants if v.id == "v1"))
+    assert layer[50, 32, 3] > 0 and not ranges["right-arm"][50, 32]  # the new arm is laid over the topwear
+    assert layer[12, 32, 3] == 0 and layer[30, 36, 3] == 0  # never over the front hair or the face
+    shown = _stack_picture(spec)  # every slot at 「基準絵のまま」: the base, pixel for pixel
+    seen = base[:, :, 3] > 0
+    assert np.array_equal(shown[seen], base[seen]) and np.array_equal(shown[:, :, 3], base[:, :, 3])
+    check = ws.run_check()
+    assert check.ok, [(i.name, i.detail) for i in check.failed()]
+    assert not any("書き出しで切れます" in i.detail for i in check.items)
+
+
+def test_arm_layers_never_cover_each_other(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    for sid in ("right-arm", "left-arm"):
+        ws.set_slot_pose(sid, True)
+        _use(ws, sid)
+    ranges = parts.slot_ranges(tmp_path, ws.project)
+    _, extents = parts.variant_layers(tmp_path, ws.project, ranges, parts.load_base(tmp_path))
+    assert not (extents[("right-arm", "v1")] & extents[("left-arm", "v1")]).any()
+    assert parts.extent_overlaps(ws.project, extents) == []
+    vdir = parts.variant_dir(tmp_path, "left-arm", "v1")  # a left arm drawn over the right arm's place
+    full = compose.to_rgba(Image.open(vdir / "full.png"))
+    mask = compose.to_mask(Image.open(vdir / "mask.png"))
+    mask[44:80, 20:28] = 255
+    full[44:80, 20:28, :3] = 255 - full[44:80, 20:28, :3]
+    Image.fromarray(mask, "L").save(vdir / "mask.png")
+    Image.fromarray(full, "RGBA").save(vdir / "full.png")
+    _, extents = parts.variant_layers(tmp_path, ws.project, ranges, parts.load_base(tmp_path))
+    assert not (extents[("left-arm", "v1")] & ranges["right-arm"]).any()  # the other arm's range stays its own
+
+
+def test_brows_off_leaves_no_hole_in_the_front_hair(tmp_path):
+    ws = make_ws(tmp_path, mouth=True)
+    _use(ws, "eyebrows")
+    base = parts.load_base(tmp_path)
+    run = ws.ming()
+    brow = parts.slot_ranges(tmp_path, ws.project)["eyebrows"]
+    own = mingparts.owners(run, base[:, :, 3])
+    under = brow & (own == mingparts.PART_INDEX["front-hair"])
+    assert under[20, 40]  # the brow seen through the bangs is in the brow range
+    spec = sets.build_export_spec(tmp_path, ws.project)
+    off = _stack_picture(spec, hide="eyebrows")
+    hair = (run.layers["front-hair"][:, :, 3] >= 128) & (base[:, :, 3] == 255)
+    assert (off[hair, 3] == 255).all()  # no transparent pixel on the front hair
+    assert (np.abs(off[under][:, :3].astype(int) - np.array((20, 60, 60))).max(axis=1) <= 10).all()  # hair colour
+    assert (off[brow & (base[:, :, 3] == 255), 3] == 255).all()
+    shown = _stack_picture(spec)  # brows on (「基準絵のまま」): the base
+    seen = base[:, :, 3] > 0
+    assert np.array_equal(shown[seen], base[seen]) and np.array_equal(shown[:, :, 3], base[:, :, 3])
 
 
 def test_a_variant_cut_by_the_export_range_is_warned_about(tmp_path):

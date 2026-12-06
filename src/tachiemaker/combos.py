@@ -506,6 +506,10 @@ def check_project(folder, project) -> ProjectCheck:
     ming = mp.load_current(folder, project.ming.swap_eyes_brows)
     ranges = pt.slot_ranges(folder, project)  # the same ranges the PSD uses
     overlaps = cp.find_overlaps(ranges)
+    layers, extents = ({}, {}) if overlaps else pt.variant_layers(folder, project, ranges, base, fulls, masks)
+    # the arms are laid over the clothes: what they cover is compared after stacking (below);
+    # only 右腕 and 左腕 covering each other stops here
+    overlaps = overlaps or pt.extent_overlaps(project, extents)
     items.append(CheckItem("スロット範囲の重なり", not overlaps,
                            "; ".join(o.describe() for o in overlaps) or "重なりなし"))
 
@@ -534,23 +538,20 @@ def check_project(folder, project) -> ProjectCheck:
         return ProjectCheck(items, total, overlaps)
 
     hollow = cp.hollow_base(base, ranges)
-    layers = {
-        s.id: {
-            v.id: cp.make_layer(base if v.id == "default" else fulls[(s.id, v.id)], ranges[s.id])
-            for v in s.variants
-        }
-        for s in project.slots
-    }
-    cut = np.zeros((h, w), dtype=bool)
+    cut0 = np.zeros((h, w), dtype=bool)
     for r in ranges.values():
-        cut |= r
+        cut0 |= r
+    on_top = [s.id for s in project.slots if pt.is_on_top(s.id)]
     fails: list[str] = []
     n = 0
     pools = [[v.id for v in s.variants] for s in project.slots]
     for ids in itertools.product(*pools):
         n += 1
         sel = {s.id: i for s, i in zip(project.slots, ids)}
-        out = cp.compose_combination(hollow, ranges, {sid: layers[sid][vid] for sid, vid in sel.items()})
+        out = cp.compose_combination(hollow, ranges, {sid: layers[sid][vid] for sid, vid in sel.items()}, on_top)
+        cut = cut0.copy()
+        for sid in on_top:  # an arm laid over the clothes changes them where it lies
+            cut |= extents[(sid, sel[sid])]
         if out[~cut].tobytes() != base[~cut].tobytes():
             fails.append("__".join(ids))
     items.append(CheckItem(f"全 {n} 組の合成", not fails,
