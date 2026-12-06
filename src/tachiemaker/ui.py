@@ -384,9 +384,9 @@ def build_app(ws: Workspace) -> gr.Blocks:
                                             label="範囲の広さ（画素、1024 幅の絵での値）")
                     pose_cb = gr.Checkbox(
                         value=False, label="ポーズを変える（範囲を広げる）",
-                        info="腕を上げる・腰に当てるなど、腕が今ない所に描くときにオン。頭の上端〜スカートの下端、"
-                             "絵の端〜体の中心線の箱の中を描き直します（顔・目・眉・口・前髪は除く）。"
-                             "PSD では元の腕の所だけ抜き、新しい腕は服の上に重ねます",
+                        info="腕を上げる・腰に当てるなど、腕が今ない所に描くときにオン。絵の上端〜スカートの下端、"
+                             "絵の端〜体の中心線の箱の中を描き直します（顔の肌・目・眉・口と前髪の内側は除く）。"
+                             "PSD では元の腕の所だけ抜き、新しい腕は服の上に重ねます。候補は 3 枚作って選べます",
                         visible=(bool(ws.has_base() and ws.is_arm(ws.project.slots[0].id))))
                     arm_pose = gr.Dropdown(
                         choices=[(label, pid) for pid, (label, _) in parts.ARM_POSES.items()], value=None,
@@ -445,10 +445,14 @@ def build_app(ws: Workspace) -> gr.Blocks:
                             raise
                         mask = None  # 目・眉・口・腕: the Ming shape is the mask
                     res = ws.redraw(slot_id, mask, text.strip(), seed=int(sd or 0), n=int(n or 1))
-                    shown = [on_background(p, "白") for p in res.previews]
+                    shown = [(on_background(p, "白"), f"{i + 1} 枚目" + (f": {c}" if c else ""))
+                             for i, (p, c) in enumerate(zip(res.previews, res.notes))]
                     note = f"（{ws.last_mask_note}）" if ws.last_mask_note else ""
+                    bad = [str(i + 1) for i, c in enumerate(res.notes) if c]
+                    warn = (f" {res.note}" if res.note
+                            else f" {'・'.join(bad)} 枚目は{parts.NO_ARM_NOTE}" if bad else "")
                     return (shown, res.job_id, 0, "選んだ候補: 1 枚目",
-                            f"候補を {len(res.previews)} 枚作りました{note}")
+                            f"候補を {len(res.previews)} 枚作りました{note}{warn}")
                 except _EXPECTED as e:
                     return gr.update(), gr.update(), gr.update(), gr.update(), _msg(e)
 

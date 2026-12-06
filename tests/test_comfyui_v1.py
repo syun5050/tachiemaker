@@ -324,7 +324,10 @@ def test_opaque_redraw_gets_matte_alpha_on_a_transparent_base(comfy, tmp_path):
     with_matte = parts.run_edit(tmp_path, p, _backend(comfy), "right-arm", m, "x", estimator=Matte())
     without = parts.run_edit(tmp_path, p, _backend(comfy), "right-arm", m, "x")
     assert np.asarray(with_matte.previews[0])[30, 4, 3] > 150  # new arm visible (2px into the soft edge)
-    assert np.asarray(without.previews[0])[30, 4, 3] == 0  # base alpha kept
+    # no matte on an arm: opaque inside the mask unless it is the white backdrop (parts.arm_candidate)
+    rgb = np.asarray(without.candidates[0].convert("RGB"))[30, 4]
+    white = int(rgb.min()) >= parts.ARM_WHITE_MIN
+    assert (np.asarray(without.previews[0])[30, 4, 3] == 0) == white
     outside = np.asarray(m) == 0
     base = parts.load_base(tmp_path)
     assert np.asarray(with_matte.previews[0])[outside].tobytes() == base[outside].tobytes()

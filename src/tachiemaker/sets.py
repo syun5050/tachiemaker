@@ -555,10 +555,9 @@ def build_export_spec(folder: str | Path, project) -> "ExportSpec":
     base = pt.load_base(folder)
     hollow = cp.to_image(cp.hollow_base(base, ranges))
     slots = []
-    star = "*" if project.radio_names else ""  # 「1 つだけ選ぶ」 names (PSDTool)
     for s in project.slots:
         variants = [
-            VariantSpec(v.id, star + v.label,
+            VariantSpec(v.id, v.label,
                         Image.open(pt.variant_dir(folder, s.id, v.id) / "layer.png").convert("RGBA"))
             for v in s.variants
         ]
@@ -647,7 +646,7 @@ def build_manifest(folder: Path, project, spec, set_id: str, psd_hash: str, read
         for v in s.variants:
             meta = _variant_meta(folder, s.id, v.id)
             variants.append({
-                "id": v.id, "label": v.label, "layer_name": ("*" if project.radio_names else "") + v.label,
+                "id": v.id, "label": v.label, "layer_name": v.label,
                 "default": v.id == ss.default,
                 "prompt": meta.get("prompt"), "seed": meta.get("seed"),
                 "lora": meta.get("lora"), "lora_strength": meta.get("strength"),
@@ -662,7 +661,7 @@ def build_manifest(folder: Path, project, spec, set_id: str, psd_hash: str, read
 
         run = mp.load_current(folder, project.ming.swap_eyes_brows)
         extra = {
-            "layout": "ming-parts", "part_layout": project.ming.part_layout, "radio_names": project.radio_names,
+            "layout": "ming-parts", "part_layout": project.ming.part_layout,
             "layers_bottom_to_top": [
                 {"kind": "group", "slot": it.label, "name": project.slot(it.label).label} if it.kind == "slot"
                 else {"kind": "pixel", "name": it.label} for it in spec.stack],
@@ -714,7 +713,6 @@ def export_project(folder: str | Path, project, out_dir: str | Path | None = Non
                  hashlib.sha256(it.image.tobytes()).hexdigest() if it.image is not None else "")
                 for it in spec.stack])]
               if spec.stack is not None else []),
-            *([("radio-names",)] if project.radio_names else []),  # old IDs stay as they were
         )
         set_id = f"set-{fp[:12]}"
         exports = Path(out_dir) if out_dir else folder / "exports"

@@ -140,7 +140,8 @@ def test_arm_pose_redraws_the_box_without_the_face_but_cuts_out_the_arm_only(tmp
     head_top = int(np.nonzero((run.layers["head"][:, :, 3] >= 128).any(axis=1))[0].min())
     skirt_bottom = int(np.nonzero((run.layers["bottomwear"][:, :, 3] >= 128).any(axis=1))[0].max())
     assert m[60, 4] and m[head_top + 1, 4] and m[skirt_bottom, 4]
-    assert not m[skirt_bottom + 2, 4] and not m[head_top - 1, 4]
+    assert not m[skirt_bottom + 2, 4]
+    assert m[head_top - 1, 4] and m[0, 4]  # a raised hand may go above the head, up to the canvas top
     assert not m[60, 80]  # the other arm's side
     assert m[50, 32] and m[75, 32]  # the topwear and the skirt may be repainted (the arm comes in front)
     assert not m[12, 32] and not m[30, 36] and not m[20, 40]  # never the front hair, the face skin, the brow

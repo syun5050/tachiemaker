@@ -201,16 +201,16 @@ def test_bf16_split_does_not_fall_back_to_int8(tmp_path, monkeypatch):
     assert comfy.graphs == [] and ws.ming() is None
 
 
-# -- 7. radio_names ---------------------------------------------------------------------
-def test_radio_names_put_a_star_before_the_variant_names(tmp_path):
+# -- 7. radio_names is gone (YMM4 does not use "*") ----------------------------------------
+def test_old_radio_names_key_still_loads_and_names_have_no_star(tmp_path):
     ws = make_ws(tmp_path, mouth=True)
     res = ws.redraw("eyes", None, "笑い", seed=1)
     ws.adopt("eyes", "smile", "笑い", res.job_id, 0)
-    plain = ws.export()
-    ws.project.radio_names = True
-    ws.save()
-    star = ws.export()
-    assert star.set_id != plain.set_id
-    psd = PSDImage.open(star.set_dir / "character.psd")
+    yml = tmp_path / "project.yaml"
+    yml.write_text(yml.read_text(encoding="utf-8") + "radio_names: true\n", encoding="utf-8")
+    ws = Workspace.open(tmp_path, backend=ws.backend)
+    out = ws.export()
+    psd = PSDImage.open(out.set_dir / "character.psd")
     eyes = next(l for l in psd if l.is_group() and l.name == "目")
-    assert sorted(c.name for c in eyes) == ["*笑い", "*通常"]
+    assert sorted(c.name for c in eyes) == ["笑い", "通常"]
+    assert "radio_names" not in out.record

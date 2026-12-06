@@ -169,8 +169,14 @@ class Project(_Strict):
     # 土台のゴミを消す: faint pixels and small islands away from the body are made transparent
     # when the base is read (parts.load_base). base_rgba.png itself is never changed.
     clean_specks: bool = True
-    # 差分の絵の名前の先頭に「*」を付ける（PSDTool などの「フォルダの中から 1 つだけ選ぶ」形）
-    radio_names: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_old_keys(cls, data: Any) -> Any:
+        # radio_names（名前の頭の「*」）はやめた: YMM4 では 1 つだけ選ぶ形にならなかった。古い project.yaml は読める
+        if isinstance(data, dict) and "radio_names" in data:
+            data = {k: v for k, v in data.items() if k != "radio_names"}
+        return data
 
     @field_validator("slot_pose")
     @classmethod

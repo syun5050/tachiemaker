@@ -214,6 +214,8 @@ SPECK_ISLAND_PX = 64  # 土台で本体から離れた島（8 連結）がこれ
 MOTTLE_ISLAND_PX = 150  # パーツの島（4 連結）がこれより小さいと、いちばん長く接するとなりのパーツに付け替える
 MOTTLE_ROUNDS = 3  # 付け替えで新しい小島ができることがあるので、変化がなくなるまで最大この回数くり返す
 MOTTLE_KEEP: tuple[str, ...] = ("eyes", "eyebrows", "mouth")  # 小さいのが普通なので、島を付け替えないパーツ
+FRAGMENT_SHARE = 0.05  # パーツの島が、そのパーツのいちばん大きい島（本体）のこの割合より小さいと、面積が大きくても付け替える
+THIN_PX = 3  # 太さがこれ以下（幅 1024 の絵で。幅に比例）の細い線で、本体の太い所とつながらないものは付け替える
 SMALL_PART_SHARE = 0.01  # 「細かく」: キャラ全体のこの割合より小さい固定パーツは、となりのパーツにまとめる
 LAYOUTS: tuple[str, ...] = ("simple", "detailed")  # パーツのまとめ方: シンプル / 細かく
 BODY_ID, BODY_LABEL = "body", "体"  # 「シンプル」で腕より下の固定パーツをまとめた 1 枚
@@ -1097,22 +1099,23 @@ def arm_sides(run: MingRun) -> dict[str, np.ndarray]:
 
 
 def pose_box(run: MingRun, slot_id: str) -> np.ndarray:
-    """動かせる範囲 of an arm (bool): rows from the top of the head to the bottom of the skirt,
-    columns from the picture edge to the body centre line, on this arm's side. The base picture
-    may be transparent there (a raised arm comes out over the background)."""
+    """動かせる範囲 of an arm (bool): rows from the top of the canvas (a raised hand may go above
+    the head) to the bottom of the skirt, columns from the picture edge to the body centre line,
+    on this arm's side. The base picture may be transparent there (a raised arm comes out over
+    the background)."""
     h, w = run.shape
     rows = np.zeros(h, dtype=bool)
-    top = np.nonzero((_alpha(run, "head") >= 0.5).any(axis=1))[0]
     bottom = np.nonzero((_alpha(run, "bottomwear") >= 0.5).any(axis=1))[0]
     if not bottom.size:  # 10 レイヤー版: the skirt is inside 服 (down to the feet)
         bottom = np.nonzero((_alpha(run, "clothes") >= 0.5).any(axis=1))[0]
-    y0 = int(top.min()) if top.size else 0
     y1 = int(bottom.max()) + 1 if bottom.size else h
-    rows[y0:y1] = True
+    rows[:y1] = True
     return rows[:, None] & arm_sides(run)[ARM_SLOTS[slot_id]]
 
 
 POSE_KEEP_PARTS: tuple[str, ...] = ("head", "eyes", "eyebrows", "mouth", "front-hair", "ornament")  # never redrawn for a pose
+POSE_HARD_KEEP: tuple[str, ...] = ("head", "eyes", "eyebrows", "mouth")  # 顔の肌・目・眉・口: 腕のポーズで絶対に描かせない
+POSE_RIM_PX = 6  # 前髪・飾りの外側の輪郭から内側この幅（幅 1024 の絵で。幅に比例）は、上げた手が重なってよい
 
 
 def pose_mask(run: MingRun, base_alpha: np.ndarray, slot_id: str, feather_px: float,
@@ -1123,9 +1126,16 @@ def pose_mask(run: MingRun, base_alpha: np.ndarray, slot_id: str, feather_px: fl
     sit above the arms). The clothes, back hair and legs stay in: the new arm comes in
     front of them. This is only the paste-back mask; the PSD cuts out the arm shape alone."""
     own = owners(run, base_alpha)
-    keep = np.isin(own, [PART_INDEX[p] for p in POSE_KEEP_PARTS])
-    for pid in ("eyes", "eyebrows", "front-hair"):
-        keep |= visible_shares(run)[PART_INDEX[pid]] >= FULL_AT
+    seen = base_alpha > 0
+    hard = np.isin(own, [PART_INDEX[p] for p in POSE_HARD_KEEP])
+    for pid in ("eyes", "eyebrows"):
+        hard |= (visible_shares(run)[PART_INDEX[pid]] >= FULL_AT) & seen
+    soft = np.isin(own, [PART_INDEX[p] for p in POSE_KEEP_PARTS]) & ~hard
+    soft |= (visible_shares(run)[PART_INDEX["front-hair"]] >= FULL_AT) & seen
+    # 上げた手が頭の横に来られるように: 元の絵で透明な所と、前髪・飾りの外側の輪郭の内側の細い帯は描き直してよい
+    rim = scaled_px(POSE_RIM_PX, run.shape[1])
+    soft &= ~_dilate(~seen, rim)
+    keep = hard | soft
     if keep_out is not None:
         keep |= keep_out
     box = pose_box(run, slot_id) & ~keep
@@ -1309,50 +1319,109 @@ def _owners(run: MingRun, base_alpha: np.ndarray) -> np.ndarray:
             break
         own = grown
         todo = own == -2
-    own = _smooth_owners(own, run.shape[1])
+    own = _smooth_owners(own, run.shape[1], arm_sides(run))
     own = _nearest_owner(own)
     for pid, m in run.fixes.items():  # 手直し last; a later fix wins; a transparent pixel stays -1
         own[m & seen] = _fix_kept_index(pid)
     return own
 
 
-def _smooth_owners(own: np.ndarray, width: int) -> np.ndarray:
-    """まだらをならす: a part's 4-neighbour island smaller than ``MOTTLE_ISLAND_PX`` (scaled to the
-    picture) goes to the neighbouring part it shares the longest border with. Islands of
-    ``MOTTLE_KEEP`` (目・眉・口) stay. Repeated until nothing changes, at most ``MOTTLE_ROUNDS``
-    times (a move can leave a new small island). An island with no part around it stays."""
-    limit = scaled_area(MOTTLE_ISLAND_PX, width)
-    keep = np.array([PART_INDEX[p] for p in MOTTLE_KEEP])
+def _move_regions(own: np.ndarray, lab: np.ndarray, n: int, move: np.ndarray) -> np.ndarray:
+    """Regions ``lab`` (0..n-1) flagged in ``move`` go to the other part they share the longest
+    4-neighbour border with. A region with no other part around it stays."""
     k = len(KEPT)
+    on = lab >= 0
+    votes = np.zeros(n * k, np.int64)
+    for dy, dx in _STEPS:
+        nb = _shifted(own, dy, dx, -1)
+        hit = on & (nb >= 0) & (nb != own)
+        hit[hit] = move[lab[hit]]
+        votes += np.bincount(lab[hit].astype(np.int64) * k + nb[hit], minlength=n * k)
+    votes = votes.reshape(n, k)
+    move = move & (votes.max(axis=1) > 0)
+    if not move.any():
+        return own
+    best = votes.argmax(axis=1).astype(np.int32)
+    where = on.copy()
+    where[on] = move[lab[on]]
+    new = own.copy()
+    new[where] = best[lab[where]]
+    return new
+
+
+def _erode(mask: np.ndarray, px: int) -> np.ndarray:
+    """Shrink a bool mask by ``px`` pixels (the same square steps as ``_dilate``; off the edge = outside)."""
+    return ~_dilate(np.pad(~mask, 1, constant_values=True), px)[1:-1, 1:-1]
+
+
+def _side_values(own: np.ndarray, sides: Mapping[str, np.ndarray] | None) -> np.ndarray:
+    """``own`` with the arm part on the left-arm side given its own value (``len(KEPT)``), so each
+    arm finds its own 本体."""
+    vals = own.copy()
+    if sides is not None and "arms" in PART_INDEX:
+        vals[(own == PART_INDEX["arms"]) & sides["left"]] = len(KEPT)
+    return vals
+
+
+def _smooth_owners(own: np.ndarray, width: int, sides: Mapping[str, np.ndarray] | None = None) -> np.ndarray:
+    """まだらをならす: these 4-neighbour pieces of a part go to the neighbouring part they share
+    the longest border with (an island with no part around it stays):
+
+    - an island smaller than ``MOTTLE_ISLAND_PX`` (scaled to the picture);
+    - an island smaller than ``FRAGMENT_SHARE`` of the part's biggest island (its 本体), however big;
+    - a thin piece (``THIN_PX`` wide or less, scaled: gone after an opening) not touching the
+      thick part of the same part.
+
+    ``MOTTLE_KEEP`` (目・眉・口, often split left/right) stay. 右腕・左腕 (``sides``) each have their
+    own 本体. Repeated until nothing changes, at most ``MOTTLE_ROUNDS`` times."""
+    limit = scaled_area(MOTTLE_ISLAND_PX, width)
+    r = max(1, int(round(THIN_PX * width / GROW_REF_WIDTH / 2.0)))  # opening radius: lines up to THIN_PX go
+    keep = np.array([PART_INDEX[p] for p in MOTTLE_KEEP])
     for _ in range(MOTTLE_ROUNDS):
+        before = own
+        # islands: small, or small next to the part's 本体
         valid = own >= 0
-        lab, n = _regions(own, valid)
+        vals = _side_values(own, sides)
+        lab, n = _regions(vals, valid)
         if n == 0:
             break
         sizes = np.bincount(lab[valid], minlength=n)
         part_of = np.zeros(n, np.int64)
-        part_of[lab[valid]] = own[valid]
-        small = (sizes < limit) & ~np.isin(part_of, keep)
-        if not small.any():
+        part_of[lab[valid]] = vals[valid]
+        main = np.zeros(int(part_of.max()) + 1, np.int64)
+        np.maximum.at(main, part_of, sizes)
+        movable = ~np.isin(part_of, keep)
+        small = movable & ((sizes < limit) | (sizes < FRAGMENT_SHARE * main[part_of]))
+        if small.any():
+            own = _move_regions(own, lab, n, small)
+        # thin pieces away from the thick part of their part
+        valid = own >= 0
+        vals = _side_values(own, sides)
+        thick = np.zeros(own.shape, bool)
+        for v in np.unique(vals[valid]):
+            if v in keep:
+                continue
+            p = vals == v
+            thick |= _dilate(_erode(p, r), r) & p
+        thin = valid & ~thick & ~np.isin(own, keep)
+        if thin.any():
+            tlab, tn = _regions(vals, thin)
+            touch = np.zeros(tn, bool)
+            tv = np.where(thick, vals, -1)
+            for dy, dx in _STEPS:
+                nb = _shifted(tv, dy, dx, -1)
+                hit = thin & (nb == vals)
+                touch[tlab[hit]] = True
+            # a part that is all thin (no thick part at all) keeps its pieces
+            has_thick = np.zeros(len(KEPT) + 1, bool)
+            has_thick[np.unique(vals[thick])] = True
+            tpart = np.zeros(tn, np.int64)
+            tpart[tlab[thin]] = vals[thin]
+            lone = ~touch & has_thick[tpart]
+            if lone.any():
+                own = _move_regions(own, tlab, tn, lone)
+        if np.array_equal(own, before):
             break
-        votes = np.zeros(n * k, np.int64)
-        for dy, dx in _STEPS:
-            nb = _shifted(own, dy, dx, -1)
-            hit = valid & (nb >= 0) & (nb != own)
-            hit[hit] = small[lab[hit]]
-            votes += np.bincount(lab[hit].astype(np.int64) * k + nb[hit], minlength=n * k)
-        votes = votes.reshape(n, k)
-        move = small & (votes.max(axis=1) > 0)
-        if not move.any():
-            break
-        best = votes.argmax(axis=1).astype(np.int32)
-        where = valid.copy()
-        where[valid] = move[lab[valid]]
-        new = own.copy()
-        new[where] = best[lab[where]]
-        if np.array_equal(new, own):
-            break
-        own = new
     return own
 
 

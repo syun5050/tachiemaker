@@ -207,6 +207,12 @@ class JobResult:
     job_id: str
     candidates: list[Image.Image]  # raw backend output
     previews: list[Image.Image]  # pasted back onto the base
+    notes: list[str] = None  # type: ignore[assignment]  # per candidate ("" = nothing to say)
+    note: str = ""  # about all candidates (every arm candidate failed the check)
+
+    def __post_init__(self) -> None:
+        if self.notes is None:
+            self.notes = [""] * len(self.previews)
 
 
 def _job_id(slot_id: str, seed: int) -> str:
@@ -265,10 +271,11 @@ def run_edit(
     for c in raw:
         if c.size != mask_l.size:
             raise BackendError(f"候補の寸法 {c.size} が基準絵と違います")
-    cands = [_with_alpha(c, base, estimator) for c in raw]
+    made = [_with_alpha(c, base, estimator) for c in raw]
+    cands = [c for c, _ in made]
     info = backend.info()
     return _store_job(folder, project, base, slot_id, mask_l, cands, {
-        "prompt": prompt, "negative": negative,
+        "prompt": prompt, "negative": negative, "cand_alpha": [s for _, s in made],
         "lora": lora, "strength": strength, "seed": seed, "n": n, "denoise": denoise,
         "seeds": [seed + i for i in range(len(cands))],
         "backend": info.kind, "model": info.model, "workflow": info.workflow,
@@ -290,16 +297,30 @@ def _store_job(
         _save_png(Image.fromarray(np.where(painted > 0, 255, 0).astype(np.uint8), "L"), jdir / "painted.png")
     for i, c in enumerate(cands):
         _save_png(c, jdir / f"cand-{i}.png")
+    mask_a = np.asarray(mask_l)
+    used = [compose.to_rgba(c) for c in cands]
+    notes = [""] * len(cands)
+    note = ""
+    check = None
+    if is_on_top(slot_id):  # 腕: the white backdrop goes, and each candidate is checked for a new arm
+        srcs = list(record.get("cand_alpha") or [])
+        srcs += ["given"] * (len(used) - len(srcs))
+        used = [arm_candidate(c, base, mask_a, s)[0] for c, s in zip(used, srcs)]
+        r = slot_ranges(folder, project, slot_id)[slot_id]  # the range it has once adopted
+        if r.any():
+            px = [new_arm_pixels(base, c, mask_a, r) for c in used]
+            ok = [arm_drawn(p, r) for p in px]
+            notes = ["" if k else NO_ARM_NOTE for k in ok]
+            note = ALL_NO_ARM_NOTE if not any(ok) else ""
+            check = {"new_arm_px": px, "need_px": int(np.ceil(ARM_NEW_SHARE * r.sum())), "drawn": ok}
     _save_json(jdir / "job.json", {
         "job_id": job_id, "slot": slot_id, **record,
         "feather_px": feather, "mask_source": mask_source,
         "base_rgba_sha256": record.get("base_rgba_sha256") or base_rgba_sha(folder),
+        **({"arm_check": check} if check else {}),
     })
-    previews = [
-        compose.to_image(compose.build_variant(base, compose.to_rgba(c), np.asarray(mask_l), feather))
-        for c in cands
-    ]
-    return JobResult(job_id, cands, previews)
+    previews = [compose.to_image(compose.build_variant(base, c, mask_a, feather)) for c in used]
+    return JobResult(job_id, cands, previews, notes, note)
 
 
 def import_candidate(
@@ -330,6 +351,7 @@ def import_candidate(
         "prompt": note, "negative": "", "lora": src.get("lora"), "strength": src.get("strength", 0.0),
         "seed": int(src.get("seed") or 0), "n": 1, "denoise": src.get("denoise", 1.0),
         "seeds": [int(src.get("seed") or 0)],
+        "cand_alpha": ["given" if image.mode == "RGBA" else "base"],
         "backend": "external", "model": src.get("model", ""), "workflow": src.get("workflow", ""),
         "backend_extra": {k: str(v) for k, v in src.items()
                           if k not in ("lora", "strength", "seed", "denoise", "model", "workflow")},
@@ -342,13 +364,14 @@ def import_candidate(
     return _store_job(folder, project, base, slot_id, mask_l, [rgba], record, feather_px, mask_source, painted)
 
 
-def _with_alpha(cand: Image.Image, base: np.ndarray, estimator: Any) -> Image.Image:
-    """RGBA candidate. An opaque one gets matte alpha, or the base alpha without a matte."""
+def _with_alpha(cand: Image.Image, base: np.ndarray, estimator: Any) -> tuple[Image.Image, str]:
+    """RGBA candidate and where its alpha came from ("backend" / "opaque" / "anime-seg" / "base").
+    An opaque one gets matte alpha (once per candidate), or the base alpha without a matte."""
     rgba = cand.convert("RGBA")
     if cand.mode == "RGBA" and rgba.getchannel("A").getextrema()[0] < 255:
-        return rgba  # the backend already gave transparency
+        return rgba, "backend"  # the backend already gave transparency
     if base[:, :, 3].min() == 255:
-        return rgba  # opaque base: nothing to cut out
+        return rgba, "opaque"  # opaque base: nothing to cut out
     arr = np.asarray(rgba, dtype=np.uint8).copy()
     if estimator is not None:
         alpha, _ = estimator.estimate(np.ascontiguousarray(arr[:, :, :3]))
@@ -356,9 +379,11 @@ def _with_alpha(cand: Image.Image, base: np.ndarray, estimator: Any) -> Image.Im
         if a.dtype != np.uint8:
             a = np.rint(np.clip(a, 0.0, 1.0) * 255.0).astype(np.uint8)
         arr[:, :, 3] = a
+        src = "anime-seg"
     else:
         arr[:, :, 3] = base[:, :, 3]
-    return Image.fromarray(arr, "RGBA")
+        src = "base"
+    return Image.fromarray(arr, "RGBA"), src
 
 
 # -- adoption -----------------------------------------------------------------
@@ -405,10 +430,20 @@ def adopt(
     cand = Image.open(cand_path).convert("RGBA")
     # A Ming mask already holds the final weights (feather 0 in the job); others use the project value.
     feather = job.get("feather_px", 0) if job.get("mask_source") == "ming" else project.feather_px
-    full = compose.build_variant(base, compose.to_rgba(cand), np.asarray(mask), feather)
+    srcs = job.get("cand_alpha") or []
+    alpha_rule: dict[str, Any] = {"source": srcs[index] if index < len(srcs) else "unknown"}
+    used = compose.to_rgba(cand)
+    if is_on_top(slot_id):  # 腕: the white backdrop MOSS painted where the old arm was goes
+        used, cleared = arm_candidate(used, base, np.asarray(mask), alpha_rule["source"])
+        alpha_rule.update({"white_backdrop": "cleared", "white_min": ARM_WHITE_MIN, "cleared_px": cleared})
+    full = compose.build_variant(base, used, np.asarray(mask), feather)
     vdir = variant_dir(folder, slot_id, variant_id)
     _save_png(mask, vdir / "mask.png")
     _save_png(cand, vdir / "candidate.png")
+    if is_on_top(slot_id):
+        _save_png(Image.fromarray(used[:, :, 3], "L"), vdir / "cand_alpha.png")
+    elif (vdir / "cand_alpha.png").is_file():
+        os.remove(vdir / "cand_alpha.png")
     _save_png(compose.to_image(full), vdir / "full.png")
     painted_src = jdir / "painted.png"
     if painted_src.is_file():
@@ -421,6 +456,11 @@ def adopt(
     seeds = job.get("seeds") or []
     meta["feather_px"] = feather
     meta["mask_source"] = job.get("mask_source", "painted")
+    meta["alpha"] = alpha_rule  # which alpha rule ran (anime-seg / base, and the white backdrop for arms)
+    if job.get("arm_check"):
+        ac = job["arm_check"]
+        meta["arm_check"] = {"new_arm_px": ac["new_arm_px"][index], "need_px": ac["need_px"],
+                             "drawn": ac["drawn"][index]}
     if meta["mask_source"] == "ming":
         meta["painted"] = painted_src.is_file()
     meta.update({"job_id": job_id, "index": index, "variant": variant_id, "slot": slot_id,
@@ -604,6 +644,11 @@ def _variant_files(folder: str | Path, project: Project):
 # topwear). These slots sit under the arms in the PSD, so an arm layer may cover them.
 ARM_BELOW: tuple[str, ...] = ("topwear", "bottomwear", "legs", "back-hair", "clothes")
 ARM_CHANGE_GROW = 3  # changed pixels are grown this much (inside the mask) to close small holes
+ARM_NEW_SHARE = 0.2  # 新しい腕らしいかたまり: 元の腕の範囲の画素数のこの割合以上（絵の大きさに関係なく同じ割合）
+ARM_NEW_DIFF = 64  # 元の絵とこれ以上（0〜255、どれかの色）違う不透明な画素を「新しく描かれた」とみなす
+ARM_WHITE_MIN = 230  # 背景の白とみなす明るさ（RGB のいちばん暗い値がこれ以上）。MOSS は白背景で描く
+NO_ARM_NOTE = "腕が描けていないかもしれません"
+ALL_NO_ARM_NOTE = "どの候補も腕が描けていないかもしれません。シードを変えてもう一度作りますか？"
 # 腕のポーズ: the English instruction draft. {side} is the side of the PICTURE the arm is on
 # (右腕 = the left side of the picture, split_arms).
 ARM_POSES: dict[str, tuple[str, str]] = {
@@ -625,11 +670,12 @@ def arm_prompt(slot_id: str, pose: str) -> str:
 
 
 def above_arm(ranges: dict[str, np.ndarray], slot_id: str) -> np.ndarray:
-    """Pixels of the ranges an arm layer must never cover: every other slot except ``ARM_BELOW``
-    (目・眉・口・前髪・顔・小物 and the other arm)."""
+    """Pixels an arm layer must never cover: the ranges of the face variants (目・眉・口, with the
+    肌（下地） under them) and of the other arm (two arm layers must not overlap). The head and
+    the front hair are not cut: they are above the arms in the PSD and simply hide the arm."""
     out = np.zeros(next(iter(ranges.values())).shape, dtype=bool) if ranges else None
     for sid, r in ranges.items():
-        if sid != slot_id and sid not in ARM_BELOW:
+        if sid != slot_id and (sid in mingparts.FACE_SLOTS or sid in mingparts.ARM_SLOTS or sid == "face"):
             out |= r
     return out
 
@@ -644,11 +690,69 @@ def layer_extent(base: np.ndarray, full: np.ndarray, mask: np.ndarray, range_s: 
     grown = mingparts._dilate(changed & inside, ARM_CHANGE_GROW) & inside
     if above is not None:
         grown &= ~above
-    return range_s | grown
+    # 描き直しで少し色が変わっただけの離れた点や線は入れない: 元の腕の範囲につながる変化と、
+    # 新しい腕らしい大きなかたまり（元の腕の範囲の ARM_NEW_SHARE 以上）だけ残す
+    extra = grown & ~range_s
+    if extra.any():
+        lab, n = mingparts._components(extra)
+        sizes = np.bincount(lab[extra], minlength=n)
+        tied = np.zeros(n, bool)
+        tied[np.unique(lab[extra & mingparts._dilate(range_s, 1)])] = True
+        big = sizes >= max(1.0, ARM_NEW_SHARE * float(range_s.sum()))
+        keep_ids = tied | big
+        extra[extra] = keep_ids[lab[extra]]
+    return range_s | extra
 
 
 def is_on_top(slot_id: str) -> bool:
     return slot_id in mingparts.ARM_SLOTS
+
+
+def clear_white_backdrop(cand: np.ndarray, base: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """腕の候補の白い背景を透明にする: inside ``mask``, the near-white pixels (``ARM_WHITE_MIN``) that a
+    flood fill from the base's transparent outside reaches through near-white pixels only (line art
+    stops it) become transparent. The colour stays; outside the mask nothing changes. Returns
+    ``(copy, pixels made transparent)``. The same rule for every picture."""
+    out = compose.to_rgba(cand).copy()
+    white = out[:, :, :3].min(axis=2) >= ARM_WHITE_MIN
+    seeds = white & (base[:, :, 3] == 0)
+    if not seeds.any():
+        return out, 0
+    lab, n = mingparts._components(white)
+    hit = np.zeros(n, bool)
+    hit[np.unique(lab[seeds])] = True
+    reached = white.copy()
+    reached[white] = hit[lab[white]]
+    clear = reached & (mask > 0) & (out[:, :, 3] > 0)
+    out[:, :, 3][clear] = 0
+    return out, int(clear.sum())
+
+
+def arm_candidate(cand: np.ndarray, base: np.ndarray, mask: np.ndarray, source: str) -> tuple[np.ndarray, int]:
+    """The arm candidate as it is pasted back: its anime-seg alpha (``source`` "anime-seg"/"backend"),
+    or without the model ("base") opaque inside the mask, then ``clear_white_backdrop``."""
+    c = compose.to_rgba(cand).copy()
+    if source == "base":  # no anime-seg: the white-backdrop rule alone decides inside the mask
+        c[:, :, 3][mask > 0] = 255
+    return clear_white_backdrop(c, base, mask)
+
+
+def new_arm_pixels(base: np.ndarray, cand: np.ndarray, mask: np.ndarray, range_s: np.ndarray) -> int:
+    """Size of the biggest 新しく描かれた腕らしいかたまり: inside the redraw mask and outside the old arm
+    range, opaque in ``cand`` (after ``clear_white_backdrop``) and ``ARM_NEW_DIFF`` away from the base
+    (or over the base's background)."""
+    cand = compose.to_rgba(cand)
+    far = np.abs(cand[:, :, :3].astype(np.int16) - base[:, :, :3].astype(np.int16)).max(axis=2) >= ARM_NEW_DIFF
+    away = ~mingparts._dilate(range_s, mingparts.scaled_px(4, base.shape[1]))
+    new = (cand[:, :, 3] >= 128) & (far | (base[:, :, 3] < 128)) & (mask > 0) & away
+    if not new.any():
+        return 0
+    lab, n = mingparts._components(new)
+    return int(np.bincount(lab[new], minlength=n).max())
+
+
+def arm_drawn(new_px: int, range_s: np.ndarray) -> bool:
+    return new_px >= ARM_NEW_SHARE * max(1, int(range_s.sum()))
 
 
 def variant_layers(folder: str | Path, project: Project, ranges: dict[str, np.ndarray],
