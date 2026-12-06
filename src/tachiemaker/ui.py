@@ -127,10 +127,13 @@ def build_app(ws: Workspace) -> gr.Blocks:
     def slot_choices() -> list[tuple[str, str]]:
         return [(f"{'● ' if ws.is_used(s.id) else ''}{s.label}（{s.id}）", s.id) for s in ws.project.slots]
 
+    advice = set(ws.rebuild_advice())  # variants made with a narrower range than now: 作り直し推奨 (kept, not removed)
+
     def variant_choices(slot_id: str | None) -> list[tuple[str, str]]:
         if not slot_id:
             return []
-        return [(v.label, v.id) for v in ws.project.slot(slot_id).variants]
+        return [(v.label + ("（作り直し推奨）" if f"{slot_id}/{v.id}" in advice else ""), v.id)
+                for v in ws.project.slot(slot_id).variants]
 
     def lora_choices() -> list[str]:
         try:
@@ -158,7 +161,9 @@ def build_app(ws: Workspace) -> gr.Blocks:
     with gr.Blocks(title="Tachiemaker") as app:
         gr.HTML(HERO)
         status = gr.Textbox(show_label=False, interactive=False, elem_id="tm-status", lines=1, max_lines=2,
-                            placeholder="ここに操作の結果が出ます", container=False)
+                            placeholder="ここに操作の結果が出ます", container=False,
+                            value=("範囲が変わったので、作り直しをおすすめする差分: " + "、".join(sorted(advice))
+                                   + "（消してはいません）") if advice else "")
 
         # ------------------------------------------------------------ 基準絵
         with gr.Tab("基準絵"):
@@ -187,6 +192,11 @@ def build_app(ws: Workspace) -> gr.Blocks:
                                                 label="Ming 用 LoRA（パーツ分けだけに使う）", allow_custom_value=True)
                         ming_lora_strength = gr.Slider(0, 2, value=ws.project.ming.lora_strength, step=0.05,
                                                        label="Ming 用 LoRA の強さ（0 = LoRA なし）")
+                        ming_swap = gr.Dropdown(
+                            choices=[("自動（目が眉より上なら入れ替える）", "auto"), ("入れ替える", "on"),
+                                     ("入れ替えない", "off")],
+                            value=ws.project.ming.swap_eyes_brows, label="目と眉の入れ替え",
+                            info="Ming が目と眉のレイヤーを逆に出したとき用。保存したファイルは変えません")
                     with gr.Accordion("⚙ 詳細設定（描き直しエンジン・画風 LoRA）", open=False):
                         backend_kind = gr.Radio(["mock", "comfyui"], value=ws.project.backend.kind,
                                                 label="描き直しエンジン（mock = GPUなしの試し用）")
@@ -365,6 +375,11 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     first_grow = ws.slot_grow(ws.project.slots[0].id) if ws.has_base() else None
                     grow_slider = gr.Slider(0, 64, step=1, value=first_grow or 0, visible=first_grow is not None,
                                             label="範囲の広さ（画素、1024 幅の絵での値）")
+                    pose_cb = gr.Checkbox(
+                        value=False, label="ポーズを変える（範囲を広げる）",
+                        info="腕を上げる・腰に当てるなど、腕が今ない所に描くときにオン。頭の上端〜スカートの下端、"
+                             "絵の端〜体の中心線の箱が範囲になります（使っている他の部位の形は除く）",
+                        visible=(bool(ws.has_base() and ws.is_arm(ws.project.slots[0].id))))
                     prompt = gr.Textbox(label="指示文", placeholder="例: 右腕を上げる / 笑顔にする", lines=2)
                     with gr.Row():
                         count = gr.Number(value=3, precision=0, minimum=1, maximum=16, label="候補の枚数")
@@ -444,6 +459,19 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return gr.update(), _msg(e)
 
+            def do_pose_select(slot_id):
+                if not slot_id or not ws.has_base():
+                    return gr.update(visible=False)
+                return gr.update(visible=ws.is_arm(slot_id), value=ws.slot_pose(slot_id))
+
+            def do_pose(slot_id, on):
+                try:
+                    ws.set_slot_pose(slot_id, bool(on))
+                    img, note = ws.range_view(slot_id)
+                    return img, f"「ポーズを変える」を{'オン' if on else 'オフ'}にしました。{note}"
+                except _EXPECTED as e:
+                    return gr.update(), _msg(e)
+
             def do_slot_marks(slot_id):
                 ids = [s.id for s in ws.project.slots]
                 return gr.update(choices=slot_choices(), value=slot_id if slot_id in ids else ids[0])
@@ -466,10 +494,10 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return gr.update(), gr.update(), _msg(e)
 
-            def do_split(text, sd, face, lora, strength):
+            def do_split(text, sd, face, lora, strength, swap):
                 try:
                     lora = None if lora in (None, "", _NO_LORA) else lora
-                    ws.set_ming_options(lora, float(strength or 0.0), bool(face))
+                    ws.set_ming_options(lora, float(strength or 0.0), bool(face), swap)
                     sheet, msg = ws.split_parts(text, int(sd or 0))
                     gr.Info(msg)
                     return sheet, gr.update(choices=slot_choices()), msg
@@ -480,7 +508,7 @@ def build_app(ws: Workspace) -> gr.Blocks:
 
             slot_added = btn_slot.click(do_add_slot, [new_slot_id, new_slot_label], [slot_dd, status])
             split_done = btn_split.click(do_split, [ming_prompt, ming_seed, ming_face, ming_lora,
-                                                    ming_lora_strength], [base_img, slot_dd, status])
+                                                    ming_lora_strength, ming_swap], [base_img, slot_dd, status])
             split_done.then(do_fix_refresh, None, [fix_view, fix_editor])
             btn_load.click(do_load_base, None, [editor, status])
             btn_run.click(do_run, [slot_dd, editor, prompt, seed, count],
@@ -491,6 +519,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
             select_outputs = [range_img, grow_slider, paint_box, status]
             slot_dd.change(do_slot_select, slot_dd, select_outputs)
             grow_slider.release(do_grow, [slot_dd, grow_slider], [range_img, status])
+            slot_dd.change(do_pose_select, slot_dd, pose_cb)
+            pose_cb.input(do_pose, [slot_dd, pose_cb], [range_img, status])
             adopted.then(do_slot_marks, slot_dd, slot_dd)
             slot_added.then(do_slot_select, slot_dd, select_outputs)
             split_done.then(do_slot_marks, slot_dd, slot_dd).then(do_slot_select, slot_dd, select_outputs)

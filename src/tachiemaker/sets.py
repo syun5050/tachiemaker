@@ -578,7 +578,7 @@ def ming_stack(folder: Path, project, hollow: np.ndarray):
 
     from . import parts as pt
 
-    run = mp.load_current(folder)
+    run = mp.load_current(folder, project.ming.swap_eyes_brows)
     if run is None:
         return None
     used = set(pt.used_slots(project))
@@ -590,6 +590,15 @@ def ming_stack(folder: Path, project, hollow: np.ndarray):
         known = part in mp.PART_INDEX or part in mp.ARM_SLOTS  # 右腕・左腕 are layers of their own
         placed.setdefault(part if known else "", []).append(s.id)
     stack: list[StackItem] = []
+    face_used = [sid for sid in mp.FACE_SLOTS if sid in used]
+    underlay = None
+    if face_used:  # 肌（下地）: what shows when every 目・眉・口 layer is switched off
+        ranges = pt.slot_ranges(folder, project)
+        target = np.zeros(hollow.shape[:2], dtype=bool)
+        for sid in face_used:
+            target |= ranges[sid]
+        img = mp.skin_underlay(run, pt.load_base(folder), target)
+        underlay = cp.to_image(img) if (img[:, :, 3] > 0).any() else None
     for part_id, label, img in mp.part_layers(run, hollow):  # bottom to top
         if part_id == "front-hair":  # slots with no part (小物 …) go just under the front hair
             stack.extend(StackItem("slot", sid) for sid in reversed(placed.pop("", [])))
@@ -601,16 +610,18 @@ def ming_stack(folder: Path, project, hollow: np.ndarray):
                 label = f"{label}（固定）"
         if label:
             stack.append(StackItem("pixel", label, cp.to_image(img)))
+        if part_id == "head" and underlay is not None:  # just above the head, under 口・眉・目
+            stack.append(StackItem("pixel", mp.UNDERLAY_LABEL, underlay))
         # first slot in project order ends up on top
         stack.extend(StackItem("slot", sid) for sid in reversed(placed.get(part_id, [])))
     stack.extend(StackItem("slot", sid) for sid in reversed(placed.get("", [])))
     return stack
 
 
-def _ming_run_id(folder: Path) -> str:
+def _ming_run_id(folder: Path, project) -> str:
     from . import mingparts as mp
 
-    run = mp.load_current(folder)
+    run = mp.load_current(folder, project.ming.swap_eyes_brows)
     return run.run_id if run else ""
 
 
@@ -642,7 +653,7 @@ def build_manifest(folder: Path, project, spec, set_id: str, psd_hash: str, read
     if spec.stack is not None:
         from . import mingparts as mp
 
-        run = mp.load_current(folder)
+        run = mp.load_current(folder, project.ming.swap_eyes_brows)
         extra = {
             "layout": "ming-parts",
             "layers_bottom_to_top": [
@@ -691,7 +702,7 @@ def export_project(folder: str | Path, project, out_dir: str | Path | None = Non
                               for v in s.variants]) for s in project.slots],
             project.style.model_dump(mode="json"),
             # parts PSD: the split and the layer order change the file (old IDs stay as they were)
-            *([("ming-parts", _ming_run_id(folder), [
+            *([("ming-parts", _ming_run_id(folder, project), [
                 (it.kind, it.label,
                  hashlib.sha256(it.image.tobytes()).hexdigest() if it.image is not None else "")
                 for it in spec.stack])]

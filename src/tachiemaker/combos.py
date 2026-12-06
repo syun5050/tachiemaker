@@ -503,7 +503,7 @@ def check_project(folder, project) -> ProjectCheck:
 
     from . import mingparts as mp
 
-    ming = mp.load_current(folder)
+    ming = mp.load_current(folder, project.ming.swap_eyes_brows)
     ranges = pt.slot_ranges(folder, project)  # the same ranges the PSD uses
     overlaps = cp.find_overlaps(ranges)
     items.append(CheckItem("スロット範囲の重なり", not overlaps,
@@ -513,6 +513,18 @@ def check_project(folder, project) -> ProjectCheck:
            if not cp.outside_identical(fulls[(sid, vid)], base, m)]
     items.append(CheckItem("マスク外の一致", not bad,
                            "基準絵と違う: " + ", ".join(bad) if bad else f"{len(masks)} 件すべてバイト一致"))
+
+    # Warnings only (they do not stop an export): what the PSD or the redraw may have cut.
+    clipped = pt.cut_variants(folder, project, ranges)
+    items.append(CheckItem("書き出しで切れる差分", True, "注意: " + "; ".join(clipped) if clipped else "切れる差分なし"))
+    edge = pt.edge_variants(folder, project)
+    items.append(CheckItem("描き直しが縁で切れていないか", True,
+                           "注意: " + "; ".join(edge) if edge else "縁やキャンバスの端で切れた差分なし"))
+    again = pt.range_changed_variants(folder, project, ranges)
+    if again:
+        items.append(CheckItem("作り直し推奨", True, "範囲が変わりました。作り直してください: " + ", ".join(again)))
+    if ming is not None and ming.swapped:
+        items.append(CheckItem("目と眉の入れ替え", True, mp.SWAP_NOTE))
 
     total = 1
     for s in project.slots:

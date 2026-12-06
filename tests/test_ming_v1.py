@@ -78,8 +78,8 @@ def test_face_masks_follow_visible_shapes_and_never_overlap(tmp_path):
     brow = m["eyebrows"]
     assert (brow[20:23, 39:43] >= 240).all()  # also under the front hair (the whole brow shape)
     rows = np.nonzero(brow[:, 40] > 0)[0]
-    assert rows.min() <= 16 and rows.max() == 25  # grown to ~2.5x the 5 px brow, stops at the eyes
-    assert brow[21, 36] > 0 and brow[21, 33] == 0  # a little sideways
+    assert rows.min() == 19 and rows.max() == 23  # no growth into the front hair (rows 8..22); stops 2 px short of the eye
+    assert brow[22, 36] > 0 and brow[22, 33] == 0  # a little sideways (row 22: not under the front hair)
     both = (m["eyes"] > 0).astype(int) + (m["eyebrows"] > 0) + (m["mouth"] > 0)
     assert both.max() == 1
 

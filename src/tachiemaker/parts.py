@@ -440,7 +440,8 @@ def painted_additions(folder: str | Path, project: Project, slot_id: str) -> lis
 def ming_weights(folder: str | Path, project: Project, run: mingparts.MingRun, base: np.ndarray,
                  used: list[str]) -> dict[str, np.ndarray]:
     ids = [s for s in used if ming_makes(folder, project, run, s)]
-    return mingparts.ming_ranges(run, base[:, :, 3], grows(project, base.shape[1]), project.feather_px, ids)
+    return mingparts.ming_ranges(run, base[:, :, 3], grows(project, base.shape[1]), project.feather_px, ids,
+                                 project.slot_pose)
 
 
 def slot_ranges(folder: str | Path, project: Project, redrawing: str | None = None,
@@ -453,7 +454,7 @@ def slot_ranges(folder: str | Path, project: Project, redrawing: str | None = No
     before. ``redrawing`` / ``painted`` add the redraw being prepared."""
     base = load_base(folder)
     shape = base.shape[:2]
-    run = mingparts.load_current(folder)
+    run = mingparts.load_current(folder, project.ming.swap_eyes_brows)
     used = used_slots(project, redrawing)
     weights = ming_weights(folder, project, run, base, used) if run is not None else {}
     out = {}
@@ -478,7 +479,7 @@ def redraw_mask(folder: str | Path, project: Project, slot_id: str,
       painted mask, as before.
     """
     project.slot(slot_id)
-    run = mingparts.load_current(folder)
+    run = mingparts.load_current(folder, project.ming.swap_eyes_brows)
     if run is None or not ming_makes(folder, project, run, slot_id):
         if painted is None:
             if run is not None and slot_id == "mouth" and mingparts.mouth_is_empty(run):
@@ -503,6 +504,69 @@ def redraw_mask(folder: str | Path, project: Project, slot_id: str,
                          f"（{sum(o.pixels for o in hits)} 画素）。塗り足した所を減らしてください")
     note = "Ming のパーツの形から範囲を作りました" + ("（塗った範囲も足しました）" if painted is not None else "")
     return mingparts.RedrawMask(m, "ming", note, painted)
+
+
+CLIP_SHARE = 0.01  # a variant loses this share of its mask to the export range: warn
+RANGE_CHANGED_MIN = 10  # a range with at least this many new pixels (and CLIP_SHARE of it) = remake
+EDGE_STEP = 32  # a change of at least this (0..255, one channel) counts as "the redraw changed it"
+EDGE_MIN = 8  # at least this many changed pixels on the mask rim / canvas edge, and EDGE_SHARE of the rim
+EDGE_SHARE = 0.02
+
+
+def _variant_files(folder: str | Path, project: Project):
+    """``(slot_id, variant, mask bool, full rgba)`` of every made variant that has both files."""
+    for s in project.slots:
+        for v in s.variants:
+            if v.id == "default":
+                continue
+            vdir = variant_dir(folder, s.id, v.id)
+            try:
+                yield s.id, v, compose.to_mask(Image.open(vdir / "mask.png")) > 0, compose.to_rgba(Image.open(vdir / "full.png"))
+            except OSError:
+                continue
+
+
+def cut_variants(folder: str | Path, project: Project, ranges: dict[str, np.ndarray]) -> list[str]:
+    """Variants whose mask has CLIP_SHARE or more outside the export range (the PSD layer cuts them)."""
+    out = []
+    for sid, v, mask, _ in _variant_files(folder, project):
+        n = int(mask.sum())
+        lost = int((mask & ~ranges[sid]).sum())
+        if n and lost >= CLIP_SHARE * n:
+            out.append(f"{project.slot(sid).label} の差分 {v.label} は書き出しで切れます（{lost} 画素）")
+    return out
+
+
+def edge_variants(folder: str | Path, project: Project) -> list[str]:
+    """Variants whose redraw changed pixels on the rim of its mask or on the canvas edge:
+    the redraw may have been cut there."""
+    base = load_base(folder)
+    out = []
+    for sid, v, mask, full in _variant_files(folder, project):
+        if mask.shape != base.shape[:2]:
+            continue
+        pad = np.pad(mask, 1, constant_values=False)
+        inner = pad[1:-1, 1:-1] & pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:]
+        rim = mask & ~inner  # next to a pixel outside the mask, or on the canvas edge
+        n = int(rim.sum())
+        changed = np.abs(full.astype(np.int16) - base.astype(np.int16)).max(axis=2) >= EDGE_STEP
+        hit = int((rim & changed).sum())
+        if n and hit >= max(EDGE_MIN, EDGE_SHARE * n):
+            out.append(f"{project.slot(sid).label} の差分 {v.label} は切れているかもしれません"
+                       "（範囲を広げるか、塗り足してください）")
+    return out
+
+
+def range_changed_variants(folder: str | Path, project: Project, ranges: dict[str, np.ndarray]) -> list[str]:
+    """Variants ("slot/variant") whose slot range is now wider than the mask they were
+    redrawn with: the redraw covers only part of the new range, so 作り直し推奨."""
+    out = []
+    for sid, v, mask, _ in _variant_files(folder, project):
+        r = ranges[sid]
+        new = int((r & ~mask).sum())
+        if new >= max(RANGE_CHANGED_MIN, CLIP_SHARE * int(r.sum())):
+            out.append(f"{sid}/{v.id}")
+    return out
 
 
 def rebuild_layers(folder: str | Path, project: Project) -> dict[str, np.ndarray]:

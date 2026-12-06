@@ -91,8 +91,8 @@ class SlotDef:
 # The slots "パーツに分ける" sets up, in Ming order (= the order of the slot list).
 SLOT_TABLE: tuple[SlotDef, ...] = (
     SlotDef("front-hair", "前髪", "front-hair", "grow", 6),
-    SlotDef("eyes", "目", "eyes", "eyes", 0),
-    SlotDef("eyebrows", "眉", "eyebrows", "eyebrows", 0),  # 0 = the brow range as it is (BROW_SPAN)
+    SlotDef("eyes", "目", "eyes", "eyes", 6),  # the eye shape's ellipse, padded by this (eye_ellipses)
+    SlotDef("eyebrows", "眉", "eyebrows", "eyebrows", 0),  # 0 = the brow range as it is (BROW_UP / BROW_DOWN)
     SlotDef("mouth", "口", "mouth", "mouth", 4),
     SlotDef("head", "顔（肌）", "head", "head", 0),
     SlotDef("topwear", "上着", "topwear", "grow", 8),
@@ -115,8 +115,13 @@ SLOT_PART: dict[str, str] = {**{d.id: d.id if d.how == "arm" else d.part for d i
 ALPHA_MIN = 8.0 / 255.0  # below this a Ming pixel counts as empty
 FULL_AT = 0.5  # visible share at which a face mask is fully white
 MOUTH_MIN_PIXELS = 24  # fewer visible mouth pixels than this = "almost empty"
-BROW_SPAN = 2.5  # brow range height = this x the brow height
+BROW_UP = 1.0  # the brow range grows up by this x the brow height (a raised 困り眉 fits)
+BROW_DOWN = 0.3  # ... and down by this x the brow height (less: the eye is just below)
+BROW_EYE_GAP = 2  # the brow range stops this many pixels short of the eye range
+FRONT_HAIR_OVER = 0.5  # a pixel where the front hair shows this much is never an eye
 BROW_GROW_X = 3
+SWAP_MODES: tuple[str, ...] = ("auto", "on", "off")  # 目と眉の入れ替え
+SWAP_NOTE = "Ming の目と眉が逆だったので入れ替えました"
 BROW_FEATHER_PX = 2
 OWN_MIN = 0.1  # a pixel needs this visible share to belong to a part directly
 ARM_GROW_PX = 12
@@ -178,6 +183,7 @@ class MingRun:
     _cache: dict[str, Any] = field(default_factory=dict, repr=False)
     # 手直し (R3.3): fix part id -> bool "this pixel is this part", oldest first (later wins)
     fixes: dict[str, np.ndarray] = field(default_factory=dict)
+    swapped: bool = False  # 目 and 眉 were exchanged on load (the saved files are not changed)
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -428,8 +434,37 @@ def save_run(
     return run
 
 
-def load_current(folder: str | Path) -> MingRun | None:
-    """The current split, or None (no split, or the base picture changed since)."""
+def eyes_above_brows(layers: Mapping[str, np.ndarray]) -> bool:
+    """True when Ming's 目 layer sits higher than its 眉 layer: the two are mixed up.
+
+    Each side of the face votes (the alpha-weighted centre row of the 眉 layer is lower
+    than that of the 目 layer); a tie goes by the summed row difference. A side where
+    one of the layers is empty does not vote."""
+    run = MingRun("", Path("."), {}, dict(layers))
+    cx = body_center_x(run)
+    cols = np.arange(run.shape[1], dtype=np.float64)[None, :] + 0.5
+    rows = np.arange(run.shape[0], dtype=np.float64)[:, None]
+    votes: list[float] = []
+    for side in (cols < cx, cols >= cx):
+        centres = []
+        for pid in ("eyes", "eyebrows"):
+            a = _alpha(run, pid) * side
+            a[a < ALPHA_MIN] = 0.0
+            total = float(a.sum())
+            if total <= 0:
+                break
+            centres.append(float((a * rows).sum()) / total)
+        else:
+            votes.append(centres[1] - centres[0])  # > 0: the brows are lower than the eyes
+    swapped = sum(v > 0 for v in votes)
+    return swapped > len(votes) - swapped or (swapped * 2 == len(votes) and sum(votes) > 0)
+
+
+def load_current(folder: str | Path, swap: str = "auto") -> MingRun | None:
+    """The current split, or None (no split, or the base picture changed since).
+
+    ``swap`` ("auto" / "on" / "off", the project's 目と眉の入れ替え): whether 目 and 眉 are
+    exchanged in memory (``run.swapped``). The files in ming/ are never changed."""
     folder = Path(folder)
     cur = folder / MING_DIR / CURRENT_FILE
     base_path = base_rgba_path(folder)
@@ -447,7 +482,9 @@ def load_current(folder: str | Path) -> MingRun | None:
     fix_file = folder / MING_DIR / FIX_FILE
     fix_stamp = (fix_file.stat().st_mtime_ns, fix_file.stat().st_size) if fix_file.is_file() else None
     run_stat = (rdir / RUN_FILE).stat()
-    key = (str(rdir.resolve()), sha, fix_stamp, run_stat.st_mtime_ns, run_stat.st_size)
+    if swap not in SWAP_MODES:
+        swap = "auto"
+    key = (str(rdir.resolve()), sha, fix_stamp, run_stat.st_mtime_ns, run_stat.st_size, swap)
     hit = _RUN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -457,7 +494,10 @@ def load_current(folder: str | Path) -> MingRun | None:
         if not path.is_file():
             return None
         layers[p.id] = compose.to_rgba(Image.open(path))
-    run = MingRun(run_id, rdir, meta, layers)
+    swapped = swap == "on" or (swap == "auto" and eyes_above_brows(layers))
+    if swapped:  # in memory only
+        layers["eyes"], layers["eyebrows"] = layers["eyebrows"], layers["eyes"]
+    run = MingRun(run_id, rdir, meta, layers, swapped=swapped)
     run.fixes = load_fixes(folder, sha, run.shape)
     _RUN_CACHE.clear()  # shortcut: keeps only the last split; enough for one open project
     _RUN_CACHE[key] = run
@@ -584,14 +624,43 @@ def alignment_iou(run: MingRun, base: np.ndarray) -> float:
     return round(int((ming & sil).sum()) / union, 4) if union else 0.0
 
 
-def face_masks(run: MingRun) -> dict[str, np.ndarray]:
+def eye_ellipses(run: MingRun, pad: int) -> np.ndarray:
+    """目の範囲の下絵 (bool): for each side of the face, the ellipse through the bounding box
+    of the whole Ming eye shape (white, lashes, lower lashes), padded by ``pad`` pixels, joined
+    with the shape grown by ``pad``. Pixels where the front hair shows ``FRONT_HAIR_OVER`` or
+    more are left out."""
+    h, w = run.shape
+    core = _alpha(run, "eyes") >= ALPHA_MIN
+    cx = body_center_x(run)
+    cols = np.arange(w, dtype=np.float64)[None, :] + 0.5
+    yy, xx = np.mgrid[0:h, 0:w]
+    out = np.zeros((h, w), dtype=bool)
+    for side in (np.broadcast_to(cols < cx, (h, w)), np.broadcast_to(cols >= cx, (h, w))):
+        part = core & side
+        if not part.any():
+            continue
+        ys, xs = np.nonzero(part)
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+        a, b = (x1 - x0) / 2.0 + pad, (y1 - y0) / 2.0 + pad
+        ell = ((xx + 0.5 - (x0 + x1) / 2.0) / a) ** 2 + ((yy + 0.5 - (y0 + y1) / 2.0) / b) ** 2 <= 1.0
+        out |= ell | _dilate(part, pad)
+    out &= visible_shares(run)[PART_INDEX["front-hair"]] < FRONT_HAIR_OVER
+    return out
+
+
+def face_masks(run: MingRun, eye_pad: int | None = None) -> dict[str, np.ndarray]:
     """Masks for 目・眉・口 from the VISIBLE share of each layer (hair over the brows is left alone).
 
     White where the share is at least ``FULL_AT``, soft below, 0 under ``ALPHA_MIN``.
     A pixel shared by two of them goes to the one that shows more, so they never
     overlap. A nearly empty mouth is left out.
+
+    目 also gets the whole eye (``eye_ellipses``, padded by ``eye_pad``, default the table's
+    growth), so lashes and the white of the eye are never left behind in another part. 眉 never
+    reaches into it.
     """
-    if "face" not in run._cache:
+    pad = scaled_px(SLOT_DEFS["eyes"].grow, run.shape[1]) if eye_pad is None else max(0, int(eye_pad))
+    if ("face", pad) not in run._cache:
         c = visible_shares(run)
         ids = list(FACE_SLOTS.values())
         stack = np.stack([c[PART_INDEX[i]] for i in ids])
@@ -605,20 +674,34 @@ def face_masks(run: MingRun) -> dict[str, np.ndarray]:
             w = np.clip(share / FULL_AT, 0.0, 1.0)
             w[(share < ALPHA_MIN) | (winner != k)] = 0.0
             out[slot_id] = np.rint(w * 255.0).astype(np.uint8)
-        brows = brow_mask(run, [m for k, m in out.items() if k != "eyebrows"])
+        if "eyes" in out:
+            ell = eye_ellipses(run, pad) & ~(out.get("mouth", np.zeros(run.shape, np.uint8)) > 0)
+            if ell.any():
+                soft = compose.inner_feather(np.where(ell, 255, 0).astype(np.uint8), min(BROW_FEATHER_PX, pad))
+                out["eyes"] = np.maximum(out["eyes"], soft)
+        eyes = out.get("eyes")
+        brows = brow_mask(run, [m for k, m in out.items() if k != "eyebrows"], eyes)
         if brows is not None:
             out["eyebrows"] = brows
-        run._cache["face"] = out
-    return run._cache["face"]
+        elif "eyebrows" in out:
+            if eyes is not None:
+                out["eyebrows"] = np.where(eyes > 0, 0, out["eyebrows"]).astype(np.uint8)
+            if not out["eyebrows"].any():
+                del out["eyebrows"]
+        run._cache[("face", pad)] = out
+    return run._cache[("face", pad)]
 
 
-def brow_mask(run: MingRun, others: Sequence[np.ndarray]) -> np.ndarray | None:
-    """眉: the WHOLE Ming brow shape (also where the front hair covers it), grown
-    up and down so the range is about ``BROW_SPAN`` times the brow height, and a
-    little sideways. A raised or tilted brow (困り眉) then fits inside. Pixels of
-    the other face masks (目・口) are left out, so the ranges never overlap.
+def brow_mask(run: MingRun, others: Sequence[np.ndarray], eyes: np.ndarray | None = None) -> np.ndarray | None:
+    """眉: the Ming brow shape (also where the front hair covers it) without the eye
+    range ``eyes``, grown up by ``BROW_UP`` and down by ``BROW_DOWN`` times the brow height and
+    a little sideways. A raised or tilted brow (困り眉) then fits inside, and the growth
+    stops ``BROW_EYE_GAP`` pixels short of the eyes. Pixels of the other face masks
+    (目・口) are left out, so the ranges never overlap.
     Feathered inside by ``BROW_FEATHER_PX``; the result is the final weight."""
     core = _alpha(run, "eyebrows") >= ALPHA_MIN
+    if eyes is not None:
+        core &= ~(eyes > 0)
     if not core.any():
         return None
     h, w = run.shape
@@ -631,20 +714,26 @@ def brow_mask(run: MingRun, others: Sequence[np.ndarray]) -> np.ndarray | None:
             continue
         ys = np.nonzero(part)[0]
         height = int(ys.max() - ys.min() + 1)
-        grow_y = int(np.ceil(height * (BROW_SPAN - 1.0) / 2.0))
-        g = part.copy()
-        for _ in range(grow_y):  # up and down
-            g[1:, :] |= g[:-1, :].copy()
-            g[:-1, :] |= g[1:, :].copy()
+        up, down = part.copy(), part.copy()
+        for _ in range(int(np.ceil(height * BROW_UP))):
+            up[:-1, :] |= up[1:, :].copy()
+        for _ in range(int(np.ceil(height * BROW_DOWN))):
+            down[1:, :] |= down[:-1, :].copy()
+        g = up | down
         for _ in range(BROW_GROW_X):  # sideways
             g[:, 1:] |= g[:, :-1].copy()
             g[:, :-1] |= g[:, 1:].copy()
         grown |= g
+    grown &= visible_shares(run)[PART_INDEX["front-hair"]] < FRONT_HAIR_OVER  # growth never takes hair
+    if eyes is not None:
+        grown &= ~_dilate(eyes > 0, BROW_EYE_GAP)
+    grown |= core  # the brow itself stays, also under the hair and next to the eye
     for m in others:
         grown &= ~(m > 0)
     if not grown.any():
         return None
-    return compose.inner_feather(np.where(grown, 255, 0).astype(np.uint8), BROW_FEATHER_PX)
+    soft = compose.inner_feather(np.where(grown, 255, 0).astype(np.uint8), BROW_FEATHER_PX)
+    return np.where(core & grown, 255, soft).astype(np.uint8)  # the brow itself is never thinned
 
 
 def _dilate(mask: np.ndarray, px: int) -> np.ndarray:
@@ -864,14 +953,28 @@ def arm_sides(run: MingRun) -> dict[str, np.ndarray]:
     return run._cache["arm_sides"]
 
 
-def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float
-               ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+def pose_box(run: MingRun, slot_id: str) -> np.ndarray:
+    """動かせる範囲 of an arm (bool): rows from the top of the head to the bottom of the skirt,
+    columns from the picture edge to the body centre line, on this arm's side. The base picture
+    may be transparent there (a raised arm comes out over the background)."""
+    h, w = run.shape
+    rows = np.zeros(h, dtype=bool)
+    top = np.nonzero((_alpha(run, "head") >= 0.5).any(axis=1))[0]
+    bottom = np.nonzero((_alpha(run, "bottomwear") >= 0.5).any(axis=1))[0]
+    y0 = int(top.min()) if top.size else 0
+    y1 = int(bottom.max()) + 1 if bottom.size else h
+    rows[y0:y1] = True
+    return rows[:, None] & arm_sides(run)[ARM_SLOTS[slot_id]]
+
+
+def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float,
+               pose: Sequence[str] = ()) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """``(wants, shapes)``: each Ming slot's range weights before other slots are
     taken into account (uint8), and its 形 (bool). ``grows`` are pixels at this width."""
     def g(sid: str) -> int:
         return max(0, int(grows.get(sid, scaled_px(SLOT_DEFS[sid].grow, run.shape[1]))))
 
-    fm = face_masks(run)
+    fm = face_masks(run, g("eyes"))  # the eye ellipse is padded by the 目 growth in there
     face: dict[str, np.ndarray] = {}
     seen = base_alpha > 0
     for sid in ("eyes", "eyebrows"):
@@ -884,7 +987,7 @@ def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], f
             if not m.any():
                 m = None
         if m is not None:
-            face[sid] = m if g(sid) == 0 else np.maximum(m, _grown_weight(m > 0, g(sid), feather_px))
+            face[sid] = m if sid == "eyes" or g(sid) == 0 else np.maximum(m, _grown_weight(m > 0, g(sid), feather_px))
     own_shapes = slot_shapes(run, base_alpha)
     if makes_range(run, "mouth") and own_shapes["mouth"].any():
         gm = g("mouth")
@@ -897,6 +1000,9 @@ def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], f
             continue
         if d.how == "arm":
             m = arm_masks(run, feather_px, g(d.id)).get(d.id)  # cached per growth
+            if d.id in pose:  # ポーズを変える: the whole box is a candidate (resolve_ranges trims it)
+                box = compose.inner_feather(np.where(pose_box(run, d.id), 255, 0).astype(np.uint8), feather_px)
+                m = box if m is None else np.maximum(m, box)
             if m is not None:
                 wants[d.id] = m
             continue
@@ -973,12 +1079,13 @@ def resolve_ranges(wants: Mapping[str, np.ndarray], shapes: Mapping[str, np.ndar
 
 
 def ming_ranges(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float,
-                used: Sequence[str]) -> dict[str, np.ndarray]:
-    """Range weights (uint8) of the used slots Ming makes."""
+                used: Sequence[str], pose: Sequence[str] = ()) -> dict[str, np.ndarray]:
+    """Range weights (uint8) of the used slots Ming makes. ``pose``: arm slots with the
+    movable box switched on."""
     used = [s for s in used if makes_range(run, s)]
     if not used:
         return {}
-    wants, shapes = slot_wants(run, base_alpha, grows, feather_px)
+    wants, shapes = slot_wants(run, base_alpha, grows, feather_px, pose)
     return resolve_ranges(wants, shapes, used)
 
 
@@ -1059,6 +1166,69 @@ def part_layers(run: MingRun, hollow: np.ndarray) -> list[tuple[str, str, np.nda
     rest = own == -2
     if rest.any():  # at the very bottom, so the front hair stays on top
         out.insert(0, ("other", "その他", np.where(rest[:, :, None], hollow, np.uint8(0)).astype(np.uint8)))
+    return out
+
+
+UNDERLAY_LABEL = "肌（下地）"
+UNDERLAY_REACH = 64  # skin colours are spread at most this far (pixels) from the target area
+UNDERLAY_SKIN_DIST = 70.0  # a seed pixel must be this close (RGB) to the median of the lighter 頭 pixels around
+
+
+def skin_underlay(run: MingRun, base: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """肌の下地: full-canvas RGBA that fills ``target`` (the 目・眉・口 ranges) where the base is
+    opaque (alpha 255) and the front hair does not own the pixel, with the colour of the skin
+    around it. The colour of the 頭 pixels outside the target is spread inward one pixel ring
+    at a time, each new pixel taking the mean of its known 4-neighbours (numpy only).
+
+    A pixel the skin does not reach stays transparent. Under the default layers (the base
+    itself) the underlay is never seen, so the picture with every default is the base."""
+    base = compose.to_rgba(base)
+    h, w = base.shape[:2]
+    own = owners(run, base[:, :, 3])
+    opaque = base[:, :, 3] == 255
+    target = target & opaque & (own != PART_INDEX["front-hair"])
+    out = np.zeros((h, w, 4), np.uint8)
+    if not target.any():
+        return out
+    ys, xs = np.nonzero(target)
+    y0, y1 = max(0, ys.min() - UNDERLAY_REACH), min(h, ys.max() + 1 + UNDERLAY_REACH)
+    x0, x1 = max(0, xs.min() - UNDERLAY_REACH), min(w, xs.max() + 1 + UNDERLAY_REACH)
+    tgt = target[y0:y1, x0:x1]
+    seed = (own[y0:y1, x0:x1] == PART_INDEX["head"]) & opaque[y0:y1, x0:x1] & ~tgt
+    if not seed.any():  # no skin around: any opaque pixel that is not hair
+        seed = opaque[y0:y1, x0:x1] & ~tgt & (own[y0:y1, x0:x1] != PART_INDEX["front-hair"])
+    if seed.any():  # skin colour only: not the dark outline pixels the 頭 part also holds
+        rgb = base[y0:y1, x0:x1, :3].astype(np.float64)
+        luma = rgb @ np.array([0.299, 0.587, 0.114])
+        light = seed & (luma >= np.median(luma[seed]))  # the lighter half: skin, not outlines or hair shade
+        dist = np.sqrt(((rgb - np.median(rgb[light], axis=0)) ** 2).sum(axis=2))
+        near = seed & (dist <= UNDERLAY_SKIN_DIST)
+        seed = near if near.any() else seed
+    known = seed.copy()
+    color = np.where(known[:, :, None], base[y0:y1, x0:x1, :3].astype(np.float64), 0.0)
+    todo = tgt.copy()
+    for _ in range(UNDERLAY_REACH):
+        if not (todo & ~known).any():
+            break
+        total = np.zeros_like(color)
+        count = np.zeros(known.shape, dtype=np.float64)
+        k = known.astype(np.float64)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            ys_to = slice(max(dy, 0), known.shape[0] + min(dy, 0))
+            ys_from = slice(max(-dy, 0), known.shape[0] + min(-dy, 0))
+            xs_to = slice(max(dx, 0), known.shape[1] + min(dx, 0))
+            xs_from = slice(max(-dx, 0), known.shape[1] + min(-dx, 0))
+            total[ys_to, xs_to] += color[ys_from, xs_from] * k[ys_from, xs_from, None]
+            count[ys_to, xs_to] += k[ys_from, xs_from]
+        new = todo & ~known & (count > 0)
+        if not new.any():
+            break
+        color[new] = total[new] / count[new][:, None]
+        known |= new
+    filled = tgt & known
+    part = out[y0:y1, x0:x1]
+    part[filled, :3] = np.rint(color[filled]).astype(np.uint8)
+    part[filled, 3] = 255
     return out
 
 

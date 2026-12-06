@@ -170,7 +170,7 @@ def test_brow_under_the_front_hair_stays_the_brows(tmp_path):
     assert r["eyebrows"][20:23, 39:43].all()  # rows 19..21 are under the front hair
     assert not r["front-hair"][20:23, 39:43].any()
     rows = np.nonzero(r["eyebrows"][:, 40])[0]
-    assert rows.min() <= 16  # the 困り眉 room above the brow is kept too
+    assert rows.min() == 19  # the growth up does not take the front hair
     assert compose.find_overlaps(r) == [] and ws.run_check().ok
 
 

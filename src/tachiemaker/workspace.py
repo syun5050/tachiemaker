@@ -315,18 +315,21 @@ class Workspace:
     # -- Ming parts ------------------------------------------------------------
     def ming(self) -> mingparts.MingRun | None:
         """The current Ming split, or None (no split / the base changed)."""
-        return mingparts.load_current(self.folder)
+        return mingparts.load_current(self.folder, self.project.ming.swap_eyes_brows)
 
     def ming_handles(self, slot_id: str) -> bool:
         """True when Ming makes this slot's range (painting is optional)."""
         return parts.ming_makes(self.folder, self.project, self.ming(), slot_id)
 
-    def set_ming_options(self, lora: str | None, strength: float, face_pass: bool) -> None:
-        """Settings of "パーツに分ける" (saved in project.yaml, ``ming``)."""
+    def set_ming_options(self, lora: str | None, strength: float, face_pass: bool,
+                         swap: str | None = None) -> None:
+        """Settings of "パーツに分ける" (saved in project.yaml, ``ming``). ``swap``: 目と眉の入れ替え."""
         cfg = self.project.ming
         cfg.lora = lora or None
         cfg.lora_strength = float(strength)
         cfg.face_pass = bool(face_pass)
+        if swap is not None:
+            cfg.swap_eyes_brows = swap  # type: ignore[assignment]  # range check below
         self.project.ming = type(cfg).model_validate(cfg.model_dump())  # range check before saving
         self.save()
 
@@ -414,9 +417,10 @@ class Workspace:
         face_msg = (f"。顔パス: {fp['seconds']} 秒、口 {fp['mouth_pixels']} 画素"
                     + (f"（顎の肌 {fp['mouth_skin_removed']} 画素を除きました）" if fp.get("mouth_skin_removed") else "")
                     if fp else (f"。{face_note}" if face_note else ""))
+        swapped = f"。{mingparts.SWAP_NOTE}" if (self.ming() and self.ming().swapped) else ""
         msg = (f"パーツに分けました（{seconds:.1f} 秒、{mingparts.LAYER_COUNT} レイヤー、背景は使いません）"
                + (f"。部位を追加: {'・'.join(added)}" if added else "")
-               + "".join(f"。{n}" for n in notes) + face_msg + mouth)
+               + "".join(f"。{n}" for n in notes) + face_msg + mouth + swapped)
         return Image.open(run.sheet_path()).convert("RGB"), msg
 
     def setup_ming_slots(self) -> tuple[list[str], list[str]]:
@@ -472,6 +476,35 @@ class Workspace:
         self.project.slot_grow_px = grow  # validated on save
         self.save()
 
+    ARM_HINT = ("腕の形を変える（上げる・腰に当てる）ときは「ポーズを変える」をオンにするか、"
+                "腕の行き先を塗り足してください")
+
+    def is_arm(self, slot_id: str) -> bool:
+        return slot_id in mingparts.ARM_SLOTS and self.ming_handles(slot_id)
+
+    def slot_pose(self, slot_id: str) -> bool:
+        return slot_id in self.project.slot_pose
+
+    def set_slot_pose(self, slot_id: str, on: bool) -> None:
+        """「ポーズを変える（範囲を広げる）」 of an arm: its range becomes the whole movable box."""
+        if not self.is_arm(slot_id):
+            raise parts.PartsError("「ポーズを変える」は Ming で分けた腕だけで使えます")
+        pose = set(self.project.slot_pose)
+        (pose.add if on else pose.discard)(slot_id)
+        self.project.slot_pose = sorted(pose)
+        self.save()
+
+    def rebuild_advice(self) -> list[str]:
+        """Variants ("slot/variant") whose range changed since they were redrawn: 作り直し推奨.
+        Nothing is removed; an empty list without a base picture."""
+        if not self.has_base():
+            return []
+        try:
+            return parts.range_changed_variants(self.folder, self.project,
+                                                parts.slot_ranges(self.folder, self.project))
+        except (parts.PartsError, OSError, ValueError):
+            return []
+
     def range_view(self, slot_id: str) -> tuple[Image.Image, str]:
         """The base picture with ``slot_id``'s range (as a redraw would use it now) in red."""
         base = parts.load_base(self.folder)
@@ -492,6 +525,11 @@ class Workspace:
             n = int((w > 0).sum())
             note = (f"Ming のパーツから作った範囲: {n} 画素" + ("（塗り足しを含む）" if add else "")
                     if n else "Ming のパーツが空なので、範囲を塗ってください")
+        run = self.ming()
+        if run is not None and run.swapped and slot_id in ("eyes", "eyebrows"):
+            note += f"。{mingparts.SWAP_NOTE}"
+        if self.is_arm(slot_id):
+            note += f"。{self.ARM_HINT}"
         red = np.array([255.0, 0.0, 0.0])
         a = (w * 0.55)[:, :, None]
         out = shown * (1.0 - a) + red * a

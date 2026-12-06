@@ -75,6 +75,9 @@ class MingConfig(_Strict):
     # What the face pass sends under the transparency: "rgb" = the picture's RGB as it is
     # (the alpha is dropped, the better result on the test picture), "white" = on white.
     face_pass_backdrop: Literal["rgb", "white"] = "rgb"
+    # 目と眉の入れ替え: "auto" swaps Ming's 目 and 眉 layers when the 目 layer sits above the 眉
+    # layer (some Ming runs mix them up), "on" always, "off" never. Saved Ming files stay as they are.
+    swap_eyes_brows: Literal["auto", "on", "off"] = "auto"
 
 
 class Variant(_Strict):
@@ -153,6 +156,15 @@ class Project(_Strict):
     # Growth of a Ming slot range in pixels on a 1024 px wide picture (slot ID -> px).
     # Missing slots use the default in mingparts.SLOT_TABLE.
     slot_grow_px: dict[str, int] = Field(default_factory=dict)
+    # 腕の「ポーズを変える（範囲を広げる）」: arm slot IDs whose range is the whole movable box
+    slot_pose: list[str] = Field(default_factory=list)
+
+    @field_validator("slot_pose")
+    @classmethod
+    def _v_pose(cls, v: list[str]) -> list[str]:
+        for k in v:
+            validate_id(k, "スロット ID")
+        return sorted(set(v))
 
     @field_validator("slot_grow_px")
     @classmethod
