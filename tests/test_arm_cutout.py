@@ -22,6 +22,11 @@ def _ring(img, y0, y1, x0, x1, colour):
     img[y0:y1, x0, :3] = img[y0:y1, x1 - 1, :3] = colour
 
 
+def _on_white(img):
+    a = img[:, :, 3:4].astype(np.float64) / 255.0
+    return np.rint(img[:, :, :3] * a + 255.0 * (1.0 - a)).astype(int)
+
+
 def _hand_scene():
     base = np.zeros((H, W, 4), np.uint8)
     base[40:160, 400:600] = (40, 40, 160, 255)  # the body
@@ -48,7 +53,11 @@ def test_bright_fingertip_joined_to_the_outside_through_a_line_gap_stays():
     assert old_rule[22:40, 130:170].all()  # the old rule took the fingertip for the white backdrop
     assert (out[0:15, 60:640, 3] == 0).all()  # the white backdrop goes
     assert (out[40:160, 400:600, 3] == 255).all()  # the body stays
-    assert (out[:, :, :3] == cand[:, :, :3]).all()  # only alpha changes
+    # where it stays or goes only alpha changes; the line's edge (白抜き) looks the same on white
+    whole = (out[:, :, 3] == 0) | (out[:, :, 3] == 255)
+    assert (out[:, :, :3][whole] == cand[:, :, :3][whole]).all()
+    assert (np.abs(_on_white(out)[~whole] - cand[:, :, :3][~whole].astype(int)) <= 1).all()
+    assert (out[:, :, :3][mask == 0] == cand[:, :, :3][mask == 0]).all()
     assert ((mask == 0) <= (out[:, :, 3] == cand[:, :, 3])).all()  # outside the mask: untouched
     full = compose.build_variant(base, out, mask, 0)
     assert compose.outside_identical(full, base, mask)

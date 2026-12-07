@@ -177,14 +177,15 @@ def test_ming_flow_to_parts_psd(tmp_path):
     assert rec["combo_count"] == 2 * 2 * 2
     psd = PSDImage.open(result.set_dir / "character.psd")
     top = [l.name for l in psd]  # bottom to top
-    assert top[0] == "体" and top[-1] == "前髪"  # シンプル: 後ろ髪・脚・スカート・上着 are one 「体」
-    for gone in ("後ろ髪", "脚", "スカート", "上着", "その他"):
+    # シンプル: 脚・スカート・上着 are one 「体」; 後ろ髪 stays a layer of its own, at the bottom
+    assert top[:2] == ["後ろ髪", "体"] and top[-1] == "前髪"
+    for gone in ("脚", "スカート", "上着", "その他", "頭", "肌（下地）"):
         assert gone not in top
     groups = {l.name: [c.name for c in l] for l in psd if l.is_group()}
     assert set(groups) == {"目", "口", "右腕"}  # only used slots get a folder (R2.1)
-    assert "眉" not in top  # unused and under 1 % of the character: inside 「頭」 (シンプル)
+    assert "眉" not in top  # unused and under 1 % of the character: inside 「顔（肌）」 (シンプル)
     assert sorted(groups["目"]) == sorted(["通常", "笑い"])
-    assert top.index("目") > top.index("頭") > top.index("右腕") > top.index("体")
+    assert top.index("目") > top.index("顔（肌）") > top.index("右腕") > top.index("体")
 
 
 def test_without_ming_nothing_changes(tmp_path):

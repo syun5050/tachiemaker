@@ -586,8 +586,9 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
     exported = [s for s in project.slots if s.id in used]
     slot_labels = {s.label for s in exported}
     keep = {mp.SLOT_PART.get(s.id) for s in exported} - {None}
-    if any(sid in used for sid in mp.FACE_SLOTS):
-        keep.add("head")  # the 肌（下地） goes just above 頭: the layer must stay where it is
+    underlay = face_underlay(folder, project, run, hollow)
+    if underlay is not None:
+        keep.add("head")  # the 肌の下地 is put into 顔（肌）: that layer must stay where it is
     pieces = mp.layout_layers(mp.part_layers(run, hollow), layout or project.ming.part_layout, keep)
     present = {pid for pid, _, _ in pieces}
     placed: dict[str, list[str]] = {}
@@ -596,18 +597,13 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
         # 右腕・左腕 are layers of their own; a part this split lacks goes under the front hair
         placed.setdefault(part if part in present else "", []).append(s.id)
     stack: list[StackItem] = []
-    face_used = [sid for sid in mp.FACE_SLOTS if sid in used]
-    underlay = None
-    if face_used:  # 肌（下地）: what shows when every 目・眉・口 layer is switched off
-        ranges = pt.slot_ranges(folder, project)
-        target = np.zeros(hollow.shape[:2], dtype=bool)
-        for sid in face_used:
-            target |= ranges[sid]
-        img = mp.skin_underlay(run, pt.load_base(folder), target)
-        underlay = cp.to_image(img) if (img[:, :, 3] > 0).any() else None
     for part_id, label, img in pieces:  # bottom to top
         if part_id == "front-hair":  # slots with no part (小物 …) go just under the front hair
             stack.extend(StackItem("slot", sid) for sid in reversed(placed.pop("", [])))
+        if part_id == "head":  # 「頭」 is the face skin: named like the slot 顔（肌）, with the underlay in it
+            label = label.replace(mp.PART_BY_ID["head"].label, mp.HEAD_LAYER_LABEL, 1)
+            if underlay is not None:  # the underlay only fills the 目・眉・口 holes: it never overlaps 頭
+                img = np.where((underlay[:, :, 3] > 0)[:, :, None], underlay, img).astype(np.uint8)
         empty = not (img[:, :, 3] > 0).any()
         if label in slot_labels:  # e.g. part 目 and folder 目
             if empty:
@@ -616,12 +612,28 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
                 label = f"{label}（固定）"
         if label:
             stack.append(StackItem("pixel", label, cp.to_image(img)))
-        if part_id == "head" and underlay is not None:  # just above the head, under 口・眉・目
-            stack.append(StackItem("pixel", mp.UNDERLAY_LABEL, underlay))
         # first slot in project order ends up on top
         stack.extend(StackItem("slot", sid) for sid in reversed(placed.get(part_id, [])))
     stack.extend(StackItem("slot", sid) for sid in reversed(placed.get("", [])))
     return stack
+
+
+def face_underlay(folder: Path, project, run, hollow: np.ndarray) -> np.ndarray | None:
+    """肌の下地 (RGBA) for the used 目・眉・口 ranges: what shows when every one of their layers is
+    switched off. It goes into 顔（肌） (``ming_stack``). None when no face slot is used or it is empty."""
+    from . import mingparts as mp
+    from . import parts as pt
+
+    used = set(pt.used_slots(project))
+    face_used = [sid for sid in mp.FACE_SLOTS if sid in used]
+    if not face_used:
+        return None
+    ranges = pt.slot_ranges(folder, project)
+    target = np.zeros(hollow.shape[:2], dtype=bool)
+    for sid in face_used:
+        target |= ranges[sid]
+    img = mp.skin_underlay(run, pt.load_base(folder), target)
+    return img if (img[:, :, 3] > 0).any() else None
 
 
 def _ming_run_id(folder: Path, project) -> str:

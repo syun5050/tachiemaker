@@ -638,7 +638,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     part_layout = gr.Radio(
                         choices=[("シンプル", "simple"), ("細かく", "detailed")], value=ws.project.ming.part_layout,
                         label="パーツのまとめ方",
-                        info="シンプル＝差し替えない服や後ろ髪を「体」1枚にまとめる。"
+                        info="シンプル＝差し替えない服や脚を「体」1枚にまとめる（後ろ髪は別の 1 枚）。"
+                             "顔の肌は「顔（肌）」1枚で、目・眉・口を消しても穴は開かない。"
                              "細かく＝パーツごとに分ける（とても小さいパーツはとなりにまとめる）")
                     with gr.Row():
                         btn_export = gr.Button("📦 PSD を書き出す", variant="primary", size="lg", scale=1,

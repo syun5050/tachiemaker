@@ -83,8 +83,8 @@ class MingConfig(_Strict):
     # Which Ming setup 「パーツに分ける」 uses (mingparts.PRESETS): "bf16-10" = BF16 + Tachie LoRA,
     # 10 layers; "int8-11" = the int8 model, 11 layers. A split keeps the preset it was made with.
     preset: Literal["bf16-10", "int8-11"] = "bf16-10"
-    # パーツのまとめ方 in the PSD: "simple" = the fixed clothes and back hair under the arms become
-    # one 「体」; "detailed" = one layer per part (parts under 1% of the character are merged).
+    # パーツのまとめ方 in the PSD: "simple" = the fixed clothes and legs under the arms become
+    # one 「体」 (後ろ髪 stays a layer of its own, at the bottom); "detailed" = one layer per part (parts under 1% of the character are merged).
     part_layout: Literal["simple", "detailed"] = "simple"
 
 

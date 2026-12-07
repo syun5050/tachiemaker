@@ -112,9 +112,9 @@ def test_eye_folder_off_leaves_skin_and_all_default_is_the_base(tmp_path):
     _use(ws, "eyes")
     _use(ws, "eyebrows")
     spec = sets.build_export_spec(tmp_path, ws.project)
-    assert any(it.kind == "pixel" and it.label == mingparts.UNDERLAY_LABEL for it in spec.stack)
     names = [it.label for it in spec.stack]
-    assert names.index(mingparts.UNDERLAY_LABEL) == names.index("頭") + 1  # just above the head layer
+    assert "頭" not in names and "肌（下地）" not in names  # one 顔（肌） layer holds the skin and its underlay
+    assert names.count(mingparts.HEAD_LAYER_LABEL) == 1
     base = parts.load_base(tmp_path)
     shown = _stack_picture(spec)
     seen = base[:, :, 3] > 0
@@ -175,7 +175,7 @@ def test_pose_arms_keep_topwear_skirt_and_front_hair_in_the_psd_and_sit_above_th
         hair_brow = int(((own == mingparts.PART_INDEX[pid]) & ranges["eyebrows"]).sum())
         assert n > 0 and got[label] >= n - taken - hair_brow and got[label] > 0.8 * n, label
     names = [(it.kind, it.label) for it in spec.stack]
-    head = next(n for n in names if n[0] == "pixel" and n[1].startswith("頭"))  # tiny parts may be merged in
+    head = next(n for n in names if n[0] == "pixel" and n[1].startswith(mingparts.HEAD_LAYER_LABEL))  # tiny parts may be merged in
     for sid in ("right-arm", "left-arm"):  # the arm folders: above the topwear, below the head
         assert names.index(("pixel", "上着")) < names.index(("slot", sid)) < names.index(head)
     layer = np.asarray(next(v.image for s in spec.slots if s.id == "right-arm" for v in s.variants if v.id == "v1"))

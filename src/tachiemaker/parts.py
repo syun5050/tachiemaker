@@ -667,6 +667,9 @@ ARM_THIN_PX = 3  # 変わった所をこの半径（幅 1024 の絵で。幅に�
 ARM_BACKDROP_MIN = 150  # 背景らしい明るさの下限（RGB のいちばん暗い値がこれ以上）
 ARM_BACKDROP_CHROMA = 12  # 背景らしい色の薄さ（RGB の最大−最小がこれ以下）。MOSS の白は 0〜2、肌や爪の明るい所は 15 以上
 ARM_WALL_PX = 2  # 塗りつぶしの前に壁（背景らしくない画素: 線・肌・服）を太らせる幅（幅 1024 の絵で。幅に比例）
+SEG_FOREGROUND = 128  # anime-seg の透明度がこれ以上（0〜255）なら「前景」。新しく描かれた白い袖はこれで残す
+ARM_EDGE_SOFT_PX = 2  # 白抜き: 消した背景のうち、残した画素からこの幅（幅 1024 の絵で。幅に比例）だけ中間の透明度に戻す
+ARM_RIM_PX = 1  # 腕のレイヤーを服の途中で切ったふち（元の腕の範囲の外）を、この幅（幅 1024 の絵で。幅に比例）だけ半透明にする
 ARM_TRACE_SHARE = 0.05  # 元の腕の範囲のこの割合以上が「不透明で背景らしい」なら、腕の跡が白く残っているかもしれない
 NO_ARM_NOTE = "腕が描けていないかもしれません"
 TRACE_NOTE = "腕の跡が白く残っているかもしれません"
@@ -693,7 +696,7 @@ def arm_prompt(slot_id: str, pose: str) -> str:
 
 def above_arm(ranges: dict[str, np.ndarray], slot_id: str) -> np.ndarray:
     """Pixels an arm layer must never cover: the ranges of the face variants (目・眉・口, with the
-    肌（下地） under them) and of the other arm (two arm layers must not overlap). The head and
+    肌の下地 of 顔（肌） under them) and of the other arm (two arm layers must not overlap). The head and
     the front hair are not cut: they are above the arms in the PSD and simply hide the arm."""
     out = np.zeros(next(iter(ranges.values())).shape, dtype=bool) if ranges else None
     for sid, r in ranges.items():
@@ -728,6 +731,27 @@ def layer_extent(base: np.ndarray, full: np.ndarray, mask: np.ndarray, range_s: 
         extra[extra] = keep_ids[lab[extra]]
     extra |= _touching(thin & ~range_s, extra)
     return range_s | extra
+
+
+def arm_layer(full: np.ndarray, ext: np.ndarray, range_s: np.ndarray) -> np.ndarray:
+    """An arm variant's layer: ``full`` inside ``ext``. Where ``ext`` cuts through what ``full``
+    shows (a sleeve or the clothes the redraw changed), the ``ARM_RIM_PX`` pixels next to the
+    cut fade (alpha x d / (k + 1) at step d), so the cut is not a stair. Inside ``range_s`` (the
+    hole cut out of the base) it stays as it is: a see-through pixel there would show the hole."""
+    full = compose.to_rgba(full)
+    layer = compose.make_layer(full, ext)
+    k = mingparts.scaled_px(ARM_RIM_PX, full.shape[1])
+    reached = ~ext & (full[:, :, 3] > 0)  # what the layer leaves out of the full picture
+    if k <= 0 or not reached.any():
+        return layer
+    a = layer[:, :, 3].astype(np.float64)
+    room = ext & ~range_s
+    for d in range(1, k + 1):
+        ring = mingparts._dilate(reached, 1) & room & ~reached
+        a[ring] *= d / (k + 1)
+        reached |= ring
+    layer[:, :, 3] = np.rint(a).astype(np.uint8)
+    return layer
 
 
 def _premultiplied(img: np.ndarray) -> np.ndarray:
@@ -849,24 +873,61 @@ def _reach(seeds: np.ndarray, allowed: np.ndarray) -> np.ndarray:
     return out
 
 
-def _clear_backdrop(cand: np.ndarray, base: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int, np.ndarray]:
+def _clear_backdrop(cand: np.ndarray, base: np.ndarray, mask: np.ndarray,
+                    seg: bool = False) -> tuple[np.ndarray, int, np.ndarray]:
+    """``seg``: the candidate's alpha comes from anime-seg (or was given), so it can be asked."""
     out = compose.to_rgba(cand).copy()
     backdrop = arm_backdrop(out, base)
     inside = mask > 0
+    new_area = inside & (base[:, :, 3] == 0)  # 元の絵で透明だった所（新しく腕が描かれる所）
     # 元の絵で透明だった所に新しく描かれた背景らしくない画素（上げた手の指先など）は、anime-seg が
     # 背景と判定しても見せる。ずれた小さな点は腕のレイヤーに入らない（layer_extent）
-    drawn = inside & (base[:, :, 3] == 0) & ~backdrop_like(out)
+    drawn = new_area & ~backdrop_like(out)
+    # 新しく描かれた所の白（白い袖・白い手袋）: anime-seg が前景と言う所は背景として消さない。
+    # 元の腕の範囲（元の絵で不透明だった所）は今まで通り白の決まりだけ（元の腕の跡の白を消す）
+    keep = new_area & (out[:, :, 3] >= SEG_FOREGROUND) if seg else np.zeros(drawn.shape, bool)
     out[:, :, 3][drawn] = 255
-    clear = backdrop & inside & (out[:, :, 3] > 0)
+    clear = backdrop & inside & (out[:, :, 3] > 0) & ~keep
     out[:, :, 3][clear] = 0
-    return out, int(clear.sum()), backdrop & inside
+    # 白抜きは新しく描かれた所だけ: 元の絵で不透明だった所（元の腕の跡）の灰色の線は戻さない。
+    # anime-seg がもともと透明にしていた背景の画素も同じ決まりで決める（どの絵も同じ式）
+    _soften_backdrop_edge(out, backdrop & inside & new_area & ~keep, inside, base.shape[1])
+    return out, int((clear & (out[:, :, 3] == 0)).sum()), backdrop & inside & ~keep
+
+
+def _soften_backdrop_edge(out: np.ndarray, clear: np.ndarray, inside: np.ndarray, width: int) -> int:
+    """白抜き: the cleared pixels within ``ARM_EDGE_SOFT_PX`` of a kept pixel (the anti-aliasing
+    of a line on the white backdrop) get back an alpha by how far they are from white,
+    ``α = (255 - min(R, G, B)) / 255``, and the colour with the white taken out,
+    ``F = 255 - (255 - C) / α``, so laid on white again they are the candidate's colour (within
+    rounding). Changes ``out`` in place; returns how many cleared pixels got some alpha back."""
+    s = mingparts.scaled_px(ARM_EDGE_SOFT_PX, width)
+    kept = inside & (out[:, :, 3] >= SEG_FOREGROUND)
+    if s <= 0 or not kept.any() or not clear.any():
+        return 0
+    band = clear & mingparts._dilate(kept, s)
+    c = out[:, :, :3][band].astype(np.float64)
+    a = 255.0 - c.min(axis=1)  # 0..105: a backdrop pixel has min(R, G, B) >= ARM_BACKDROP_MIN
+    a8 = np.rint(a).astype(np.uint8)
+    on = a8 > 0
+    f = np.zeros_like(c)
+    f[on] = 255.0 - (255.0 - c[on]) * 255.0 / a8[on, None].astype(np.float64)
+    rgb = out[:, :, :3][band]
+    rgb[on] = np.rint(np.clip(f[on], 0, 255)).astype(np.uint8)
+    out[:, :, :3][band] = rgb
+    alpha = out[:, :, 3][band]
+    alpha[on] = a8[on]
+    out[:, :, 3][band] = alpha
+    return int(on.sum())
 
 
 def clear_white_backdrop(cand: np.ndarray, base: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int]:
     """腕の候補の白い背景を透明にする: inside ``mask``, the ``arm_backdrop`` pixels become
     transparent and what was drawn over the base's background that is not background-like
-    becomes opaque. The colour stays; outside the mask nothing changes. Returns ``(copy,
-    pixels made transparent)``. The same rule for every picture."""
+    becomes opaque; the cleared pixels right next to what stays get a middle alpha (白抜き,
+    ``_soften_backdrop_edge``). Outside the mask nothing changes. Returns ``(copy, pixels made
+    fully transparent)``. The same rule for every picture. (Without anime-seg: ``arm_candidate``
+    keeps the white drawn over the background only when it is given an anime-seg alpha.)"""
     out, n, _ = _clear_backdrop(cand, base, mask)
     return out, n
 
@@ -879,7 +940,7 @@ def arm_candidate(cand: np.ndarray, base: np.ndarray, mask: np.ndarray, source: 
     c = compose.to_rgba(cand).copy()
     if source == "base":  # no anime-seg: the white-backdrop rule alone decides inside the mask
         c[:, :, 3][mask > 0] = 255
-    return _clear_backdrop(c, base, mask)
+    return _clear_backdrop(c, base, mask, seg=source != "base")
 
 
 def arm_trace(cand: np.ndarray, mask: np.ndarray, range_s: np.ndarray) -> dict[str, Any]:
@@ -940,7 +1001,9 @@ def variant_layers(folder: str | Path, project: Project, ranges: dict[str, np.nd
                 if mask is None:
                     mask = compose.to_mask(Image.open(vdir / "mask.png"))
                 ext = layer_extent(base, full, mask, r, above_arm(ranges, s.id))
-            layers[s.id][v.id] = compose.make_layer(full, ext)
+                layers[s.id][v.id] = arm_layer(full, ext, r)
+            else:
+                layers[s.id][v.id] = compose.make_layer(full, ext)
             extents[(s.id, v.id)] = ext
     return layers, extents
 

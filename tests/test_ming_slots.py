@@ -237,7 +237,7 @@ def test_psd_has_right_and_left_arm_layers(tmp_path):
     names = [l.name for l in psd]
     assert psd[names.index("右腕")].is_group() and not psd[names.index("左腕")].is_group()
     assert len(names) == len(set(names))
-    assert names.index("体") < names.index("左腕") < names.index("頭")  # the arms are in front of the clothes (体)
+    assert names.index("体") < names.index("左腕") < names.index("顔（肌）")  # the arms are in front of the clothes (体)
 
 
 # -- task 5: fixes and the colour view -------------------------------------------------------

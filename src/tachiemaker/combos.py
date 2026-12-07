@@ -570,18 +570,26 @@ def check_project(folder, project) -> ProjectCheck:
         from . import sets as st
 
         mouth = "（口はほぼ空なので塗ったマスク）" if ming.meta.get("mouth_almost_empty") else ""
-        seen = hollow[:, :, 3] > 0  # fully transparent pixels carry no colour
+        # 顔（肌） also holds the 肌の下地, which only fills the cut-out 目・眉・口 ranges
+        under = st.face_underlay(folder, project, ming, hollow)
+        want = hollow.copy()
+        under_ok = True
+        if under is not None:
+            fill = under[:, :, 3] > 0
+            under_ok = not (fill & (hollow[:, :, 3] > 0)).any()
+            want[fill] = under[fill]
+        seen = want[:, :, 3] > 0  # fully transparent pixels carry no colour
         for layout, name in (("simple", "シンプル"), ("detailed", "細かく")):
             stack = st.ming_stack(folder, project, hollow, layout) or []
-            pieces = [np.asarray(it.image) for it in stack if it.kind == "pixel" and it.label != mp.UNDERLAY_LABEL]
+            pieces = [np.asarray(it.image) for it in stack if it.kind == "pixel"]
             stacked = np.zeros_like(hollow)
             claimed = np.zeros((h, w), dtype=np.int32)
             for img in pieces:
                 on = img[:, :, 3] > 0
                 claimed += on
                 stacked[on] = img[on]
-            exact = (np.array_equal(stacked[seen], hollow[seen])
-                     and np.array_equal(stacked[:, :, 3], hollow[:, :, 3])
+            exact = (under_ok and np.array_equal(stacked[seen], want[seen])
+                     and np.array_equal(stacked[:, :, 3], want[:, :, 3])
                      and int(claimed.max(initial=0)) <= 1)
             items.append(CheckItem(f"パーツ分け（Ming・{name}）", exact,
                                    f"{len(pieces)} 枚に分けて重ねると土台と一致{mouth}" if exact

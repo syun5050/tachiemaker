@@ -221,6 +221,8 @@ LAYOUTS: tuple[str, ...] = ("simple", "detailed")  # パーツのまとめ方: �
 BODY_ID, BODY_LABEL = "body", "体"  # 「シンプル」で腕より下の固定パーツをまとめた 1 枚
 # PSD の並び（下から）。腕のフォルダより下か上かだけが見た目に効く（固定パーツどうしは重ならない）。
 BELOW_ARMS: tuple[str, ...] = ("back-hair", "legs", "bottomwear", "clothes", "topwear")
+# 「シンプル」でも「体」にまとめず 1 枚のまま残す、腕より下の固定パーツ（体の前に垂れる横の髪も後ろ髪に入る）
+OWN_LAYER_BELOW: tuple[str, ...] = ("back-hair",)
 ABOVE_ARMS: tuple[str, ...] = ("head", "mouth", "eyebrows", "eyes", "ornament", "front-hair")
 # 「シンプル」で「頭」にまとめる、腕より上の固定パーツ（飾り: 10 レイヤー版の L1 は髪飾りなど顔まわり）
 INTO_HEAD: tuple[str, ...] = ("ornament",)
@@ -1491,9 +1493,10 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
     merged layer stays on its side of the arm folders. ``keep``: parts with a used slot
     (a folder of their own); they stay as they are. Empty layers are dropped.
 
-    - "simple": every fixed part under the arms (``BELOW_ARMS``) becomes one 「体」 at the
-      bottom; ``INTO_HEAD`` parts go into 「頭」. The arms, 頭, 目・眉・口 and 前髪 stay, but a
-      tiny one (below) goes into its neighbour, keeping the neighbour's name.
+    - "simple": every fixed part under the arms (``BELOW_ARMS``) but ``OWN_LAYER_BELOW``
+      (後ろ髪, the lowest) becomes one 「体」; ``INTO_HEAD`` parts go into 「頭」. 後ろ髪, the arms,
+      頭, 目・眉・口 and 前髪 stay, but a tiny one (below) goes into its neighbour, keeping the
+      neighbour's name (後ろ髪・頭・前髪 never).
     - "detailed": one layer per part; names of merged parts are joined (「スカート・脚」).
 
     Both: a fixed part under ``SMALL_PART_SHARE`` of the whole character goes into the part on
@@ -1523,7 +1526,7 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
         items[:] = [it for it in items if it[0] != item[0]]
 
     if layout == "simple":
-        below = [it for it in fixed() if it[0] in BELOW_ARMS]
+        below = [it for it in fixed() if it[0] in BELOW_ARMS and it[0] not in OWN_LAYER_BELOW]
         if below:
             body = below[0]  # the lowest: under the arm folders
             for it in below[1:]:
@@ -1535,7 +1538,7 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
                 merge(head, it, head[1])
     # A fixed part under SMALL_PART_SHARE of the character goes into the part on its side it
     # touches most (also a part with a folder: fixed layers never overlap). シンプル keeps 頭・前髪.
-    stays = {"head", "front-hair", BODY_ID} if layout == "simple" else set()
+    stays = {"head", "front-hair", BODY_ID, *OWN_LAYER_BELOW} if layout == "simple" else set()
     total = sum(int((img[:, :, 3] > 0).sum()) for _, _, img in pieces)
     while True:
         small = sorted((it for it in fixed() if it[0] not in stays and px(it) < SMALL_PART_SHARE * total), key=px)
@@ -1552,7 +1555,7 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
             return [tuple(it) for it in items]  # type: ignore[misc]
 
 
-UNDERLAY_LABEL = "肌（下地）"
+HEAD_LAYER_LABEL = SLOT_DEFS["head"].label  # 「頭」の固定レイヤーの PSD での名前（肌の下地も入る 1 枚）: 顔（肌）
 UNDERLAY_REACH = 64  # skin colours are spread at most this far (pixels) from the target area
 UNDERLAY_SKIN_DIST = 70.0  # a seed pixel must be this close (RGB) to the median of the lighter 頭 pixels around
 
