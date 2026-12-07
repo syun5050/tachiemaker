@@ -310,9 +310,12 @@ def _store_job(
         if r.any():
             px = [new_arm_pixels(base, c, mask_a, r) for c in used]
             ok = [arm_drawn(p, r) for p in px]
-            notes = ["" if k else NO_ARM_NOTE for k in ok]
+            traces = [arm_trace(c, mask_a, r) for c in used]
+            notes = ["、".join(n for n in ("" if k else NO_ARM_NOTE, TRACE_NOTE if t["warn"] else "") if n)
+                     for k, t in zip(ok, traces)]
             note = ALL_NO_ARM_NOTE if not any(ok) else ""
-            check = {"new_arm_px": px, "need_px": int(np.ceil(ARM_NEW_SHARE * r.sum())), "drawn": ok}
+            check = {"new_arm_px": px, "need_px": int(np.ceil(ARM_NEW_SHARE * r.sum())), "drawn": ok,
+                     "trace": traces}
     _save_json(jdir / "job.json", {
         "job_id": job_id, "slot": slot_id, **record,
         "feather_px": feather, "mask_source": mask_source,
@@ -419,6 +422,8 @@ def adopt(
     if not cand_path.is_file():
         raise PartsError(f"候補 {index} がありません")
     slot = project.slot(slot_id)
+    # 腕の跡のチェックに使う元の腕の範囲（この差分を足す前に。足すとまだ無いマスクを探す）
+    arm_range = slot_ranges(folder, project, slot_id)[slot_id] if is_on_top(slot_id) else None
     try:
         slot.variant(variant_id)
     except KeyError:
@@ -433,17 +438,25 @@ def adopt(
     srcs = job.get("cand_alpha") or []
     alpha_rule: dict[str, Any] = {"source": srcs[index] if index < len(srcs) else "unknown"}
     used = compose.to_rgba(cand)
+    if alpha_rule["source"] == "unknown" and np.array_equal(used[:, :, 3], base[:, :, 3]):
+        alpha_rule["source"] = "base"  # an older job without the record: its alpha is the base's (no anime-seg)
+    backdrop = trace = None
     if is_on_top(slot_id):  # 腕: the white backdrop MOSS painted where the old arm was goes
-        used, cleared = arm_candidate(used, base, np.asarray(mask), alpha_rule["source"])
-        alpha_rule.update({"white_backdrop": "cleared", "white_min": ARM_WHITE_MIN, "cleared_px": cleared})
+        used, cleared, backdrop = arm_candidate(used, base, np.asarray(mask), alpha_rule["source"])
+        alpha_rule.update({"white_backdrop": "cleared", "backdrop_min": ARM_BACKDROP_MIN,
+                           "backdrop_chroma": ARM_BACKDROP_CHROMA, "cleared_px": cleared})
+        if arm_range is not None and arm_range.any():
+            trace = arm_trace(used, np.asarray(mask), arm_range)
     full = compose.build_variant(base, used, np.asarray(mask), feather)
     vdir = variant_dir(folder, slot_id, variant_id)
     _save_png(mask, vdir / "mask.png")
     _save_png(cand, vdir / "candidate.png")
+    for name in ("cand_alpha.png", "backdrop.png"):
+        if not is_on_top(slot_id) and (vdir / name).is_file():
+            os.remove(vdir / name)
     if is_on_top(slot_id):
         _save_png(Image.fromarray(used[:, :, 3], "L"), vdir / "cand_alpha.png")
-    elif (vdir / "cand_alpha.png").is_file():
-        os.remove(vdir / "cand_alpha.png")
+        _save_png(Image.fromarray(np.where(backdrop, 255, 0).astype(np.uint8), "L"), vdir / "backdrop.png")
     _save_png(compose.to_image(full), vdir / "full.png")
     painted_src = jdir / "painted.png"
     if painted_src.is_file():
@@ -461,6 +474,8 @@ def adopt(
         ac = job["arm_check"]
         meta["arm_check"] = {"new_arm_px": ac["new_arm_px"][index], "need_px": ac["need_px"],
                              "drawn": ac["drawn"][index]}
+    if trace is not None:
+        meta["arm_trace"] = {**trace, "note": TRACE_NOTE if trace["warn"] else ""}
     if meta["mask_source"] == "ming":
         meta["painted"] = painted_src.is_file()
     meta.update({"job_id": job_id, "index": index, "variant": variant_id, "slot": slot_id,
@@ -643,11 +658,18 @@ def _variant_files(folder: str | Path, project: Project):
 # variant layer also holds what the redraw changed around it (a raised arm in front of the
 # topwear). These slots sit under the arms in the PSD, so an arm layer may cover them.
 ARM_BELOW: tuple[str, ...] = ("topwear", "bottomwear", "legs", "back-hair", "clothes")
-ARM_CHANGE_GROW = 3  # changed pixels are grown this much (inside the mask) to close small holes
+ARM_CHANGE_GROW = 3  # 腕のレイヤーの小さな穴をふさぐ幅（クロージング。幅 1024 の絵で。幅に比例）
 ARM_NEW_SHARE = 0.2  # 新しい腕らしいかたまり: 元の腕の範囲の画素数のこの割合以上（絵の大きさに関係なく同じ割合）
-ARM_NEW_DIFF = 64  # 元の絵とこれ以上（0〜255、どれかの色）違う不透明な画素を「新しく描かれた」とみなす
-ARM_WHITE_MIN = 230  # 背景の白とみなす明るさ（RGB のいちばん暗い値がこれ以上）。MOSS は白背景で描く
+ARM_SHIFT_PX = 2  # ずれに強い差: 基準絵をこの画素数（幅 1024 の絵で。幅に比例）までずらしてどれかと色が近ければ「変わっていない」
+ARM_THIN_PX = 3  # 変わった所をこの半径（幅 1024 の絵で。幅に比例）でオープニングし、細い線は太い所にくっついた分だけ入れる
+# 腕の候補の「背景らしい画素」: 明るく、色が薄い。MOSS は白背景で描き、元の腕の所にうっすら灰色の
+# 跡を残すことがある（手順 0 で 2 枚とも 157〜199）。その跡も背景に入れる明るさまで下げる。
+ARM_BACKDROP_MIN = 150  # 背景らしい明るさの下限（RGB のいちばん暗い値がこれ以上）
+ARM_BACKDROP_CHROMA = 12  # 背景らしい色の薄さ（RGB の最大−最小がこれ以下）。MOSS の白は 0〜2、肌や爪の明るい所は 15 以上
+ARM_WALL_PX = 2  # 塗りつぶしの前に壁（背景らしくない画素: 線・肌・服）を太らせる幅（幅 1024 の絵で。幅に比例）
+ARM_TRACE_SHARE = 0.05  # 元の腕の範囲のこの割合以上が「不透明で背景らしい」なら、腕の跡が白く残っているかもしれない
 NO_ARM_NOTE = "腕が描けていないかもしれません"
+TRACE_NOTE = "腕の跡が白く残っているかもしれません"
 ALL_NO_ARM_NOTE = "どの候補も腕が描けていないかもしれません。シードを変えてもう一度作りますか？"
 # 腕のポーズ: the English instruction draft. {side} is the side of the PICTURE the arm is on
 # (右腕 = the left side of the picture, split_arms).
@@ -683,16 +705,19 @@ def above_arm(ranges: dict[str, np.ndarray], slot_id: str) -> np.ndarray:
 def layer_extent(base: np.ndarray, full: np.ndarray, mask: np.ndarray, range_s: np.ndarray,
                  above: np.ndarray | None) -> np.ndarray:
     """Where an arm variant's layer holds pixels (bool): its range (where the old arm was cut
-    out) and, inside its redraw mask, what the redraw changed (``EDGE_STEP``), grown by
-    ``ARM_CHANGE_GROW`` to close small holes, without ``above``."""
-    changed = np.abs(full.astype(np.int16) - base.astype(np.int16)).max(axis=2) >= EDGE_STEP
-    inside = mask > 0
-    grown = mingparts._dilate(changed & inside, ARM_CHANGE_GROW) & inside
-    if above is not None:
-        grown &= ~above
-    # 描き直しで少し色が変わっただけの離れた点や線は入れない: 元の腕の範囲につながる変化と、
-    # 新しい腕らしい大きなかたまり（元の腕の範囲の ARM_NEW_SHARE 以上）だけ残す
-    extra = grown & ~range_s
+    out, all of it) and, inside its redraw mask and without ``above``, what the redraw really
+    drew (``arm_changes``): the thick changes tied to the range or big (``ARM_NEW_SHARE``),
+    the thin ones touching those, small holes closed (``ARM_CHANGE_GROW``)."""
+    thick, thin = arm_changes(base, full, mask, above)
+    # 太い変化の小さな穴とすき間をふさいでから（袖のふちと腕が 1 つのかたまりになる）、
+    # 描き直しでずれただけの線や、少し色が変わっただけの離れた点は入れない: 元の腕の範囲につながる
+    # 太い変化と、新しい腕らしい大きなかたまりだけ残す（輪郭線伝いのつながりは数えない）
+    g = mingparts.scaled_px(ARM_CHANGE_GROW, base.shape[1])
+    if g > 0 and thick.any():
+        inside = (mask > 0) if above is None else (mask > 0) & ~above
+        thick = mingparts._erode(mingparts._dilate(thick, g), g) & inside
+        thin &= ~thick
+    extra = thick & ~range_s
     if extra.any():
         lab, n = mingparts._components(extra)
         sizes = np.bincount(lab[extra], minlength=n)
@@ -701,50 +726,178 @@ def layer_extent(base: np.ndarray, full: np.ndarray, mask: np.ndarray, range_s: 
         big = sizes >= max(1.0, ARM_NEW_SHARE * float(range_s.sum()))
         keep_ids = tied | big
         extra[extra] = keep_ids[lab[extra]]
+    extra |= _touching(thin & ~range_s, extra)
     return range_s | extra
+
+
+def _premultiplied(img: np.ndarray) -> np.ndarray:
+    a = compose.to_rgba(img).astype(np.int32)
+    out = a.copy()
+    out[:, :, :3] = (a[:, :, :3] * a[:, :, 3:4] + 127) // 255  # transparent pixels: the same whatever their colour
+    return out
+
+
+def shift_diff(img: np.ndarray, ref: np.ndarray, px: int) -> np.ndarray:
+    """ずれに強い差 (0..255): per pixel, the smallest difference (the largest of the RGBA
+    channels, premultiplied) to any ``ref`` pixel at most ``px`` away (square)."""
+    a, b = _premultiplied(img), _premultiplied(ref)
+    h, w = a.shape[:2]
+    d = max(0, int(px))
+    pad = np.pad(b, ((d, d), (d, d), (0, 0)), mode="edge")
+    best = np.full((h, w), 255, np.int32)
+    for dy in range(2 * d + 1):
+        for dx in range(2 * d + 1):
+            best = np.minimum(best, np.abs(a - pad[dy:dy + h, dx:dx + w]).max(axis=2))
+    return best
+
+
+def arm_changes(base: np.ndarray, full: np.ndarray, mask: np.ndarray,
+                above: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """What an arm redraw changed inside ``mask`` (without ``above``), as ``(thick, thin)``:
+    ``EDGE_STEP`` or more away from every base pixel within ``ARM_SHIFT_PX`` (a line or cloth
+    moved by 1-2 px is not a change), split by an opening of radius ``ARM_THIN_PX``."""
+    w = base.shape[1]
+    changed = (shift_diff(full, base, mingparts.scaled_px(ARM_SHIFT_PX, w)) >= EDGE_STEP) & (mask > 0)
+    if above is not None:
+        changed &= ~above
+    r = max(1, mingparts.scaled_px(ARM_THIN_PX, w))
+    thick = mingparts._dilate(mingparts._erode(changed, r), r) & changed
+    return thick, changed & ~thick
+
+
+def _touching(pieces: np.ndarray, core: np.ndarray) -> np.ndarray:
+    """The 4-neighbour pieces of ``pieces`` that touch ``core``."""
+    if not pieces.any() or not core.any():
+        return np.zeros(pieces.shape, bool)
+    lab, n = mingparts._components(pieces)
+    hit = np.zeros(n, bool)
+    hit[np.unique(lab[pieces & mingparts._dilate(core, 1)])] = True
+    out = pieces.copy()
+    out[pieces] = hit[lab[pieces]]
+    return out
+
+
+def arm_changed(base: np.ndarray, full: np.ndarray, mask: np.ndarray,
+                above: np.ndarray | None = None) -> np.ndarray:
+    """「変わった所」 of an arm redraw (bool): the thick changes and the thin ones touching them."""
+    thick, thin = arm_changes(base, full, mask, above)
+    return thick | _touching(thin, thick)
 
 
 def is_on_top(slot_id: str) -> bool:
     return slot_id in mingparts.ARM_SLOTS
 
 
-def clear_white_backdrop(cand: np.ndarray, base: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int]:
-    """腕の候補の白い背景を透明にする: inside ``mask``, the near-white pixels (``ARM_WHITE_MIN``) that a
-    flood fill from the base's transparent outside reaches through near-white pixels only (line art
-    stops it) become transparent. The colour stays; outside the mask nothing changes. Returns
-    ``(copy, pixels made transparent)``. The same rule for every picture."""
-    out = compose.to_rgba(cand).copy()
-    white = out[:, :, :3].min(axis=2) >= ARM_WHITE_MIN
-    seeds = white & (base[:, :, 3] == 0)
+def backdrop_like(rgb: np.ndarray) -> np.ndarray:
+    """背景らしい画素 (bool): bright (``ARM_BACKDROP_MIN``) and colourless (``ARM_BACKDROP_CHROMA``).
+    Skin, nails and other pale colours are not."""
+    c = np.asarray(rgb)[:, :, :3].astype(np.int16)
+    lo, hi = c.min(axis=2), c.max(axis=2)
+    return (lo >= ARM_BACKDROP_MIN) & (hi - lo <= ARM_BACKDROP_CHROMA)
+
+
+def arm_backdrop(cand: np.ndarray, base: np.ndarray) -> np.ndarray:
+    """The background of an arm candidate (bool, whole canvas): the wall (pixels that are not
+    ``backdrop_like``: lines, skin, clothes) is grown by ``ARM_WALL_PX`` to close small gaps in
+    the line art; a fill from the base's transparent pixels runs through the background-like
+    pixels outside that grown wall, then grows back by the same width through background-like
+    pixels only (the white right next to a line goes too, the wall is never crossed).
+
+    shortcut: every background-like pixel over the base's transparent pixels is a seed, so a pure
+    white highlight wider than the grown wall drawn there (a white glove, a nail highlight) goes
+    too; skin and pale colours stay by ``ARM_BACKDROP_CHROMA``. Seed only from the outside of
+    the mask when such pictures show up."""
+    bd = backdrop_like(cand)
+    g = mingparts.scaled_px(ARM_WALL_PX, base.shape[1])
+    passable = bd & ~mingparts._dilate(~bd, g) if g > 0 else bd
+    seeds = passable & (base[:, :, 3] == 0)
     if not seeds.any():
-        return out, 0
-    lab, n = mingparts._components(white)
-    hit = np.zeros(n, bool)
-    hit[np.unique(lab[seeds])] = True
-    reached = white.copy()
-    reached[white] = hit[lab[white]]
-    clear = reached & (mask > 0) & (out[:, :, 3] > 0)
+        return np.zeros(bd.shape, bool)
+    reached = _reach(seeds, passable)
+    for _ in range(g):
+        reached = mingparts._dilate(reached, 1) & bd
+    return reached
+
+
+def _reach(seeds: np.ndarray, allowed: np.ndarray) -> np.ndarray:
+    """The ``allowed`` pixels 4-neighbour joined to ``seeds`` (``seeds`` within ``allowed``).
+
+    Grown step by step only in the box of the allowed pixels that are not seeds (outside it
+    every allowed pixel is a seed already): much faster than labelling the whole canvas."""
+    todo = allowed & ~seeds
+    out = seeds.copy()
+    if not todo.any():
+        return out
+    ys, xs = np.nonzero(todo)
+    h, w = allowed.shape
+    y0, y1 = max(0, ys.min() - 1), min(h, ys.max() + 2)
+    x0, x1 = max(0, xs.min() - 1), min(w, xs.max() + 2)
+    a = allowed[y0:y1, x0:x1]
+    r = seeds[y0:y1, x0:x1].copy()
+    while True:
+        before = int(r.sum())
+        for _ in range(16):
+            g = r.copy()
+            g[1:, :] |= r[:-1, :]
+            g[:-1, :] |= r[1:, :]
+            g[:, 1:] |= r[:, :-1]
+            g[:, :-1] |= r[:, 1:]
+            r = g & a
+        if int(r.sum()) == before:
+            break
+    out[y0:y1, x0:x1] = r
+    return out
+
+
+def _clear_backdrop(cand: np.ndarray, base: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int, np.ndarray]:
+    out = compose.to_rgba(cand).copy()
+    backdrop = arm_backdrop(out, base)
+    inside = mask > 0
+    # 元の絵で透明だった所に新しく描かれた背景らしくない画素（上げた手の指先など）は、anime-seg が
+    # 背景と判定しても見せる。ずれた小さな点は腕のレイヤーに入らない（layer_extent）
+    drawn = inside & (base[:, :, 3] == 0) & ~backdrop_like(out)
+    out[:, :, 3][drawn] = 255
+    clear = backdrop & inside & (out[:, :, 3] > 0)
     out[:, :, 3][clear] = 0
-    return out, int(clear.sum())
+    return out, int(clear.sum()), backdrop & inside
 
 
-def arm_candidate(cand: np.ndarray, base: np.ndarray, mask: np.ndarray, source: str) -> tuple[np.ndarray, int]:
+def clear_white_backdrop(cand: np.ndarray, base: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """腕の候補の白い背景を透明にする: inside ``mask``, the ``arm_backdrop`` pixels become
+    transparent and what was drawn over the base's background that is not background-like
+    becomes opaque. The colour stays; outside the mask nothing changes. Returns ``(copy,
+    pixels made transparent)``. The same rule for every picture."""
+    out, n, _ = _clear_backdrop(cand, base, mask)
+    return out, n
+
+
+def arm_candidate(cand: np.ndarray, base: np.ndarray, mask: np.ndarray, source: str
+                  ) -> tuple[np.ndarray, int, np.ndarray]:
     """The arm candidate as it is pasted back: its anime-seg alpha (``source`` "anime-seg"/"backend"),
-    or without the model ("base") opaque inside the mask, then ``clear_white_backdrop``."""
+    or without the model ("base") opaque inside the mask, then ``clear_white_backdrop``.
+    Returns ``(rgba, pixels made transparent, the background judged inside the mask)``."""
     c = compose.to_rgba(cand).copy()
     if source == "base":  # no anime-seg: the white-backdrop rule alone decides inside the mask
         c[:, :, 3][mask > 0] = 255
-    return clear_white_backdrop(c, base, mask)
+    return _clear_backdrop(c, base, mask)
+
+
+def arm_trace(cand: np.ndarray, mask: np.ndarray, range_s: np.ndarray) -> dict[str, Any]:
+    """腕の跡のチェック: opaque, background-like pixels of the pasted candidate inside the old arm
+    range. ``warn`` at ``ARM_TRACE_SHARE`` of the range or more."""
+    c = compose.to_rgba(cand)
+    px = int((range_s & (mask > 0) & (c[:, :, 3] >= 128) & backdrop_like(c)).sum())
+    share = px / max(1, int(range_s.sum()))
+    return {"px": px, "share": round(share, 4), "warn": bool(share >= ARM_TRACE_SHARE)}
 
 
 def new_arm_pixels(base: np.ndarray, cand: np.ndarray, mask: np.ndarray, range_s: np.ndarray) -> int:
-    """Size of the biggest 新しく描かれた腕らしいかたまり: inside the redraw mask and outside the old arm
-    range, opaque in ``cand`` (after ``clear_white_backdrop``) and ``ARM_NEW_DIFF`` away from the base
-    (or over the base's background)."""
+    """Size of the biggest 新しく描かれた腕らしいかたまり: inside the redraw mask and away from the old
+    arm range, opaque in ``cand`` (after ``clear_white_backdrop``) and changed by the same rule as
+    the arm layer (``arm_changed``)."""
     cand = compose.to_rgba(cand)
-    far = np.abs(cand[:, :, :3].astype(np.int16) - base[:, :, :3].astype(np.int16)).max(axis=2) >= ARM_NEW_DIFF
     away = ~mingparts._dilate(range_s, mingparts.scaled_px(4, base.shape[1]))
-    new = (cand[:, :, 3] >= 128) & (far | (base[:, :, 3] < 128)) & (mask > 0) & away
+    new = arm_changed(base, cand, mask) & (cand[:, :, 3] >= 128) & away
     if not new.any():
         return 0
     lab, n = mingparts._components(new)
@@ -815,8 +968,7 @@ def cut_variants(folder: str | Path, project: Project, ranges: dict[str, np.ndar
         n = int(mask.sum())
         if is_on_top(sid):
             ext = layer_extent(base, full, mask, ranges[sid], above_arm(ranges, sid))
-            changed = np.abs(full.astype(np.int16) - base.astype(np.int16)).max(axis=2) >= EDGE_STEP
-            lost = int((mask & changed & ~ext).sum())
+            lost = int((arm_changed(base, full, mask) & ~ext).sum())
         else:
             lost = int((mask & ~ranges[sid]).sum())
         if n and lost >= CLIP_SHARE * n:

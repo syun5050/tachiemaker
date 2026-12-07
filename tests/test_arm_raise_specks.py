@@ -50,7 +50,7 @@ def test_without_the_matte_model_the_white_rule_alone_decides_inside_the_mask():
     base, cand, mask = _scene()
     cand[:, :, 3] = base[:, :, 3]  # no anime-seg: the candidate got the base alpha
     cand[2:10, 60:70, :3] = (200, 150, 120)  # a raised hand over the old background
-    out, _ = parts.arm_candidate(cand, base, mask, "base")
+    out, _, _ = parts.arm_candidate(cand, base, mask, "base")
     assert (out[5:10, 60:65, 3] == 255).all()  # the hand shows (inside the mask)
     assert (out[2:5, 60:70, 3] == 0).all()  # outside the mask the base alpha stays
     assert (out[10:50, 20:26, 3] == 0).all()
@@ -105,16 +105,16 @@ def test_layer_extent_drops_small_far_changes_but_keeps_joined_and_big_ones():
     r = np.zeros((h, w), bool)
     r[40:60, 10:20] = True  # old arm: 200 px, 20% = 40 px
     full = base.copy()
-    full[50, 20:30, 0] = 200  # joined to the arm range
-    full[90, 90, 0] = 200  # a far speck: grown by ARM_CHANGE_GROW it is still under 40 px
+    full[48:53, 20:30, 0] = 200  # a thick piece joined to the arm range
+    full[90, 90, 0] = 200  # a far speck
     full[5:15, 60:70, 0] = 200  # a big new piece (100 px)
     full[80, 50, 0] = 200  # another far speck
+    full[58, 20:40, 0] = 200  # a thin line joined to the arm range only: not an arm
     mask = np.full((h, w), 255, np.uint8)
     ext = parts.layer_extent(base, full, mask, r, None)
     assert ext[50, 25] and ext[10, 65]
-    assert not ext[80, 50] and not ext[90, 90]
-    ext_all = r | (mingparts._dilate(np.abs(full.astype(int) - base).max(axis=2) >= parts.EDGE_STEP,
-                                     parts.ARM_CHANGE_GROW))
+    assert not ext[80, 50] and not ext[90, 90] and not ext[58, 30]
+    ext_all = r | (np.abs(full.astype(int) - base).max(axis=2) >= parts.EDGE_STEP)
     assert ext.sum() < ext_all.sum()
 
 
