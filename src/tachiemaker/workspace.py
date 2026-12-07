@@ -237,6 +237,8 @@ class Workspace:
             a = np.rint(np.clip(a, 0.0, 1.0) * 255.0).astype(np.uint8)
         out = base.copy()
         out[:, :, 3] = a
+        # ふちの半透明の画素に混ざった元の背景の色（白など）を引く。不透明な画素の色は変わらない
+        out = compose.unmix_backdrop(out, compose.backdrop_colour(base, a))
         parts.set_base_rgba(self.folder, compose.to_image(out))
         clear = int((a == 0).sum())
         share = 100.0 * clear / a.size

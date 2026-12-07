@@ -177,8 +177,8 @@ def test_ming_flow_to_parts_psd(tmp_path):
     assert rec["combo_count"] == 2 * 2 * 2
     psd = PSDImage.open(result.set_dir / "character.psd")
     top = [l.name for l in psd]  # bottom to top
-    # シンプル: 脚・スカート・上着 are one 「体」; 後ろ髪 stays a layer of its own, at the bottom
-    assert top[:2] == ["後ろ髪", "体"] and top[-1] == "前髪"
+    # シンプル: 脚・スカート・上着 are one 「体」; 前髪 and 後ろ髪 are one 「髪」 (this split has no 飾り)
+    assert top[0] == "体" and top[-1] == "髪" and "後ろ髪" not in top and "前髪" not in top and "髪飾り" not in top
     for gone in ("脚", "スカート", "上着", "その他", "頭", "肌（下地）"):
         assert gone not in top
     groups = {l.name: [c.name for c in l] for l in psd if l.is_group()}

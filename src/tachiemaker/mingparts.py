@@ -224,8 +224,12 @@ BELOW_ARMS: tuple[str, ...] = ("back-hair", "legs", "bottomwear", "clothes", "to
 # 「シンプル」でも「体」にまとめず 1 枚のまま残す、腕より下の固定パーツ（体の前に垂れる横の髪も後ろ髪に入る）
 OWN_LAYER_BELOW: tuple[str, ...] = ("back-hair",)
 ABOVE_ARMS: tuple[str, ...] = ("head", "mouth", "eyebrows", "eyes", "ornament", "front-hair")
-# 「シンプル」で「頭」にまとめる、腕より上の固定パーツ（飾り: 10 レイヤー版の L1 は髪飾りなど顔まわり）
-INTO_HEAD: tuple[str, ...] = ("ornament",)
+# 「シンプル」で「髪」1 枚にまとめるパーツ（固定パーツどうしは重ならないので見た目は変わらない）
+HAIR_PARTS: tuple[str, ...] = ("back-hair", "front-hair")
+# 「髪」は腕のフォルダより上（今までの前髪の場所、髪飾りのすぐ下）に置く。ユーザーが決めた
+# （腕より下だと、ゆかりで腕が髪のふちにかぶる画素が 180、上だと後ろ髪が腕にかぶる画素が 40）
+HAIR_ID, HAIR_LABEL = "hair", "髪"
+ORNAMENT_LABEL = "髪飾り"  # 「シンプル」の飾り（10 レイヤー版の L1: 髪飾り・チョーカーなど）。いちばん上の 1 枚
 
 
 def scaled_area(px: float, width: int) -> int:
@@ -1493,10 +1497,10 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
     merged layer stays on its side of the arm folders. ``keep``: parts with a used slot
     (a folder of their own); they stay as they are. Empty layers are dropped.
 
-    - "simple": every fixed part under the arms (``BELOW_ARMS``) but ``OWN_LAYER_BELOW``
-      (後ろ髪, the lowest) becomes one 「体」; ``INTO_HEAD`` parts go into 「頭」. 後ろ髪, the arms,
-      頭, 目・眉・口 and 前髪 stay, but a tiny one (below) goes into its neighbour, keeping the
-      neighbour's name (後ろ髪・頭・前髪 never).
+    - "simple": every fixed part under the arms (``BELOW_ARMS``) but the hair becomes one 「体」;
+      前髪 and 後ろ髪 (``HAIR_PARTS``, without a folder) become one 「髪」 over the arm folders;
+      飾り is 「髪飾り」 on top. The arms, 頭 and 目・眉・口 stay, but a tiny
+      one (below) goes into its neighbour, keeping the neighbour's name (体・髪・髪飾り・頭 never).
     - "detailed": one layer per part; names of merged parts are joined (「スカート・脚」).
 
     Both: a fixed part under ``SMALL_PART_SHARE`` of the whole character goes into the part on
@@ -1514,6 +1518,8 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
         return [it for it in items if it[0] not in keep and it[0] not in ARM_SLOTS]
 
     def side(pid: str) -> str:
+        if pid == HAIR_ID:
+            return "above"
         return "below" if pid in BELOW_ARMS or pid == BODY_ID else "above"
 
     def px(it: list) -> int:
@@ -1526,19 +1532,31 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
         items[:] = [it for it in items if it[0] != item[0]]
 
     if layout == "simple":
-        below = [it for it in fixed() if it[0] in BELOW_ARMS and it[0] not in OWN_LAYER_BELOW]
+        below = [it for it in fixed() if it[0] in BELOW_ARMS and it[0] not in HAIR_PARTS]
         if below:
             body = below[0]  # the lowest: under the arm folders
             for it in below[1:]:
                 merge(body, it, BODY_LABEL)
             body[0], body[1] = BODY_ID, BODY_LABEL
-        head = find("head")
-        if head is not None:
-            for it in [it for it in fixed() if it[0] in INTO_HEAD]:
-                merge(head, it, head[1])
+        # 髪: 前髪と後ろ髪（横の髪も入る）を 1 枚に。前髪にフォルダがあるときは前髪は別のまま
+        hair = [it for it in fixed() if it[0] in HAIR_PARTS]
+        if hair:
+            top = hair[0]
+            for it in hair[1:]:
+                merge(top, it, HAIR_LABEL)
+            top[0], top[1] = HAIR_ID, HAIR_LABEL
+            items.remove(top)
+            items.append(top)  # over the arm folders, where 前髪 was (under 髪飾り)
+        # 髪飾り: 頭にまとめず 1 枚で、いちばん上（小さくてもとなりにまとめない）
+        orn = find("ornament")
+        if orn is not None and "ornament" not in keep:
+            orn[1] = ORNAMENT_LABEL
+            items.remove(orn)
+            items.append(orn)
     # A fixed part under SMALL_PART_SHARE of the character goes into the part on its side it
     # touches most (also a part with a folder: fixed layers never overlap). シンプル keeps 頭・前髪.
-    stays = {"head", "front-hair", BODY_ID, *OWN_LAYER_BELOW} if layout == "simple" else set()
+    stays = ({"head", "front-hair", BODY_ID, HAIR_ID, "ornament", *OWN_LAYER_BELOW}
+             if layout == "simple" else set())
     total = sum(int((img[:, :, 3] > 0).sum()) for _, _, img in pieces)
     while True:
         small = sorted((it for it in fixed() if it[0] not in stays and px(it) < SMALL_PART_SHARE * total), key=px)

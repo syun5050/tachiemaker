@@ -598,7 +598,8 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
         placed.setdefault(part if part in present else "", []).append(s.id)
     stack: list[StackItem] = []
     for part_id, label, img in pieces:  # bottom to top
-        if part_id == "front-hair":  # slots with no part (小物 …) go just under the front hair
+        if part_id == "front-hair" or (part_id == mp.HAIR_ID and "front-hair" not in present):
+            # slots with no part (小物 …) go just under the front hair (or 髪 holding it)
             stack.extend(StackItem("slot", sid) for sid in reversed(placed.pop("", [])))
         if part_id == "head":  # 「頭」 is the face skin: named like the slot 顔（肌）, with the underlay in it
             label = label.replace(mp.PART_BY_ID["head"].label, mp.HEAD_LAYER_LABEL, 1)

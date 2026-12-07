@@ -42,6 +42,7 @@ def _sleeve_scene(gap: int):
     seg = np.zeros((H, W), np.uint8)  # anime-seg: the sleeve and the body are the character
     seg[y0:y1, x0:x1] = 255
     seg[100:200, 400:700] = 255
+    seg[100:200, 400:480] = 0  # the white MOSS left where the old arm was: anime-seg calls it background
     cand[:, :, 3] = seg
     mask = np.zeros((H, W), np.uint8)
     mask[0:200, 50:650] = 255
@@ -132,9 +133,9 @@ def test_simple_keeps_back_hair_apart_from_the_body(tmp_path):
     _use(ws, "eyes")
     assert ws.project.ming.part_layout == "simple"
     top = [l.name for l in PSDImage.open(ws.export().set_dir / "character.psd")]
-    assert top[:2] == ["後ろ髪", "体"]
+    assert top[0] == "体" and "後ろ髪" not in top  # 後ろ髪 is in 「髪」 (fix/shoulder-edges)
     spec = sets.build_export_spec(tmp_path, ws.project)
-    hair = next(np.asarray(it.image) for it in spec.stack if it.label == "後ろ髪")
+    hair = next(np.asarray(it.image) for it in spec.stack if it.label == mingparts.HAIR_LABEL)
     body = next(np.asarray(it.image) for it in spec.stack if it.label == "体")
     own = mingparts.owners(ws.ming(), parts.load_base(tmp_path)[:, :, 3])
     bh = own == mingparts.PART_INDEX["back-hair"]

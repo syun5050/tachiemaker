@@ -203,6 +203,34 @@ def hollow_base(base: Array, ranges: Mapping[str, Array]) -> Array:
     return np.where(cut[:, :, None], np.uint8(0), base).astype(np.uint8)
 
 
+def backdrop_colour(rgb: Array, alpha: Array) -> Array | None:
+    """The colour of the picture's old background: the median RGB of the pixels the cut-out made
+    fully transparent (None when there are none)."""
+    gone = np.asarray(alpha) == 0
+    if not gone.any():
+        return None
+    return np.median(np.asarray(rgb)[:, :, :3][gone].astype(np.float64), axis=0)
+
+
+def unmix_backdrop(rgba: Array, bg: Array | None) -> Array:
+    """色の白抜き of a cut-out: a see-through edge pixel (0 < alpha < 255) still holds the old
+    background mixed in, ``C = α F + (1 - α) B``; it gets back ``F = B + (C - B) / α`` (clipped), so
+    laid on the old background it is the same colour again (within rounding). Opaque and fully
+    transparent pixels stay as they are."""
+    out = to_rgba(rgba)
+    if bg is None:
+        return out
+    a = out[:, :, 3]
+    semi = (a > 0) & (a < 255)
+    if not semi.any():
+        return out
+    c = out[:, :, :3][semi].astype(np.float64)
+    al = a[semi].astype(np.float64)[:, None] / 255.0
+    b = np.asarray(bg, np.float64)[None, :]
+    out[:, :, :3][semi] = np.rint(np.clip(b + (c - b) / al, 0, 255)).astype(np.uint8)
+    return out
+
+
 def default_layer(base: Array, range_s: Array) -> Array:
     """The default variant ("基準絵のまま"): the base inside ``R_s``."""
     return make_layer(base, range_s)

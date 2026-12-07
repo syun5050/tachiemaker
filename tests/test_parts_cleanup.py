@@ -96,8 +96,9 @@ def test_layouts_keep_the_picture_and_the_arm_side(tmp_path):
     pieces = mingparts.part_layers(ws.ming(), parts.load_base(tmp_path))
     simple = mingparts.layout_layers(pieces, "simple")
     names = [label for _, label, _ in simple]
-    assert names[:2] == ["後ろ髪", "体"] and names.index("体") < names.index("左腕") < names.index("頭")
-    assert not {"脚", "スカート", "上着"} & set(names)  # 後ろ髪 is not in 「体」 (fix/edges-and-parts)
+    assert names[0] == "体" and names.index("体") < names.index("左腕") < names.index("頭")
+    # 前髪と後ろ髪は「髪」1 枚 (fix/shoulder-edges); 後ろ髪 is not in 「体」
+    assert not {"脚", "スカート", "上着", "後ろ髪", "前髪"} & set(names) and names.count("髪") == 1
     kept = mingparts.layout_layers(pieces, "simple", keep={"topwear"})  # 上着 has a folder: stays
     assert "上着" in [label for _, label, _ in kept]
     for layout in mingparts.LAYOUTS:
@@ -152,7 +153,7 @@ def test_bf16_split_sets_up_its_slots_and_the_simple_psd(tmp_path):
     report = ws.run_check()
     assert report.ok, [(i.name, i.detail) for i in report.failed()]
     top = [l.name for l in PSDImage.open(ws.export().set_dir / "character.psd")]
-    assert top[:2] == ["後ろ髪", "体"] and "飾り" not in top and top[-1] == "前髪"  # 飾り is in 顔（肌） (face side)
+    assert top[0] == "体" and top[-2:] == ["髪", "髪飾り"]  # 飾り is a layer of its own, on top
     assert "顔（肌）" in top and "頭" not in top and "肌（下地）" not in top
     with pytest.raises(ValueError, match="10 枚必要"):
         ws.store_split([Image.fromarray(a, "RGBA") for a in ming_layers(True)], {})
