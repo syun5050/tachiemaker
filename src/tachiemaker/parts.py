@@ -127,6 +127,20 @@ def load_base(folder: str | Path) -> np.ndarray:
     return _cleaned(path)[0].copy()
 
 
+def old_backdrop(folder: str | Path, base: np.ndarray) -> np.ndarray | None:
+    """The colour of the picture's old background (``compose.backdrop_colour`` of the original
+    ``base/base.png`` where ``base`` is transparent), or None (white) when the original is not an
+    opaque picture of the same size (it was transparent already)."""
+    path = Path(folder) / "base" / "base.png"
+    try:
+        orig = compose.to_rgba(Image.open(path))
+    except OSError:
+        return None
+    if orig.shape != base.shape or orig[:, :, 3].min() < 255:
+        return None
+    return compose.backdrop_colour(orig, base[:, :, 3])
+
+
 def base_specks(folder: str | Path) -> int | None:
     """How many speck pixels ``load_base`` took out; None when cleaning is off."""
     path = Path(folder) / "base" / "base_rgba.png"
@@ -664,6 +678,9 @@ def _variant_files(folder: str | Path, project: Project):
 ARM_BELOW: tuple[str, ...] = ("topwear", "bottomwear", "legs", "back-hair", "clothes")
 ARM_CHANGE_GROW = 3  # 腕のレイヤーの小さな穴をふさぐ幅（クロージング。幅 1024 の絵で。幅に比例）
 ARM_NEW_SHARE = 0.2  # 新しい腕らしいかたまり: 元の腕の範囲の画素数のこの割合以上（絵の大きさに関係なく同じ割合）
+ARM_BODY_NEAR_PX = 12  # 腕の下に体があったはずの所: 腕以外のパーツから幅 1024 でこの距離以内で、腕以外のパーツをこの半径で閉じた形の内側（元の腕の範囲を広げた幅 ARM_GROW_PX と同じ）
+ARM_JOIN_SHARE = 0.2  # 体の上だけにある小さなかたまり（腰に置いた手など）: 元の腕の範囲の画素数のこの割合より小さいときだけ、新しい腕につなげる（大きいのは描き直された体・上着のすそ）
+ARM_NEW_NEAR_PX = 3  # 新しい腕のかたまりのすぐ横（幅 1024 の絵で。幅に比例）の変わった所（袖の付け根など）も腕のレイヤーに入れる
 ARM_SHIFT_PX = 2  # ずれに強い差: 基準絵をこの画素数（幅 1024 の絵で。幅に比例）までずらしてどれかと色が近ければ「変わっていない」
 ARM_THIN_PX = 3  # 変わった所をこの半径（幅 1024 の絵で。幅に比例）でオープニングし、細い線は太い所にくっついた分だけ入れる
 # 腕の候補の「背景らしい画素」: 明るく、色が薄い。MOSS は白背景で描き、元の腕の所にうっすら灰色の
@@ -713,31 +730,101 @@ def above_arm(ranges: dict[str, np.ndarray], slot_id: str) -> np.ndarray:
 
 
 def layer_extent(base: np.ndarray, full: np.ndarray, mask: np.ndarray, range_s: np.ndarray,
-                 above: np.ndarray | None) -> np.ndarray:
-    """Where an arm variant's layer holds pixels (bool): its range (where the old arm was cut
-    out, all of it) and, inside its redraw mask and without ``above``, what the redraw really
-    drew (``arm_changes``): the thick changes tied to the range or big (``ARM_NEW_SHARE``),
-    the thin ones touching those, small holes closed (``ARM_CHANGE_GROW``)."""
+                 above: np.ndarray | None, body: np.ndarray | None = None) -> np.ndarray:
+    """Where an arm variant's layer holds pixels (bool): ``new_arm`` (outside the old arm range:
+    the new arm only; inside it: all but what the redraw drew away from the new arm and the body).
+    The clothes next to the old arm that the redraw merely repainted stay out (the 体 layer shows
+    the base there). ``body``: ``arm_body``; None = the whole range (no Ming split)."""
+    outside, inside = new_arm(base, full, mask, range_s, above, body)
+    return outside | inside
+
+
+def _closed_changes(base: np.ndarray, full: np.ndarray, mask: np.ndarray,
+                    above: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """``arm_changes`` with the small holes and gaps of the thick changes closed
+    (``ARM_CHANGE_GROW``): a sleeve rim and its arm become one piece."""
     thick, thin = arm_changes(base, full, mask, above)
-    # 太い変化の小さな穴とすき間をふさいでから（袖のふちと腕が 1 つのかたまりになる）、
-    # 描き直しでずれただけの線や、少し色が変わっただけの離れた点は入れない: 元の腕の範囲につながる
-    # 太い変化と、新しい腕らしい大きなかたまりだけ残す（輪郭線伝いのつながりは数えない）
     g = mingparts.scaled_px(ARM_CHANGE_GROW, base.shape[1])
     if g > 0 and thick.any():
         inside = (mask > 0) if above is None else (mask > 0) & ~above
         thick = mingparts._erode(mingparts._dilate(thick, g), g) & inside
         thin &= ~thick
+    return thick, thin
+
+
+def arm_body(run: mingparts.MingRun | None, base: np.ndarray) -> np.ndarray | None:
+    """The base pixels Ming gives to a part that is not the arms (bool), or None without a split."""
+    if run is None:
+        return None
+    own = mingparts.owners(run, base[:, :, 3])
+    return (own >= 0) & (own != mingparts.PART_INDEX["arms"]) & (base[:, :, 3] > 0)
+
+
+def new_arm(base: np.ndarray, full: np.ndarray, mask: np.ndarray, range_s: np.ndarray,
+            above: np.ndarray | None = None, body: np.ndarray | None = None,
+            ) -> tuple[np.ndarray, np.ndarray]:
+    """新しい腕: the one rule for what of an arm redraw goes into its layer, as
+    ``(outside, inside)`` (bool; outside / inside the old arm range ``range_s``).
+
+    Outside: (i) of the pieces of the thick changes outside ``range_s`` (joined without going
+    through the old arm range), the ONE that holds the most pixels drawn over the base's
+    background (base transparent, redraw opaque), or, with none, the one holding most of
+    ``new_arm_blob``, and the small pieces (``ARM_JOIN_SHARE``) lying on the body only (no pixel
+    over the background) that it reaches through the visible pixels of the range (a hand on the
+    hip); (ii) the changed
+    pixels within ``ARM_NEW_NEAR_PX`` of those (a sleeve root). A piece not reached that way
+    (clothes next to the old arm, merely repainted) or a second piece over the background (a leg
+    drawn beside the leg) is not the new arm.
+
+    Inside (``body`` given, ``arm_body``): the range without what the redraw changed (1) away from
+    the new arm (not joined to the outside piece through visible pixels of the range) and
+    (2) away from the body (not within ``ARM_BODY_NEAR_PX`` of ``body`` inside ``body`` closed by
+    the same radius: where the body should have been under the old arm). Those pixels were the
+    old arm only; once it moved away they are background, whatever the redraw drew there.
+    Unchanged pixels stay (``kept_under`` leaves those that are unchanged in every pose to the
+    layer under the arms). ``body`` None: the whole range.
+
+    shortcut: one outside piece only; a new arm the old range splits into two pieces outside it
+    loses the smaller one outside (its part inside the range stays). Upgrade when a pose needs it."""
+    w = base.shape[1]
+    full = compose.to_rgba(full)
+    thick, thin = _closed_changes(base, full, mask, above)
     extra = thick & ~range_s
+    core = np.zeros(range_s.shape, bool)
+    on_body_pieces = np.zeros(range_s.shape, bool)
     if extra.any():
         lab, n = mingparts._components(extra)
+        over_bg = extra & (base[:, :, 3] == 0) & (full[:, :, 3] >= SEG_FOREGROUND)
+        votes = np.bincount(lab[over_bg], minlength=n)
+        if not votes.any():
+            blob = new_arm_blob(base, full, mask, range_s) & extra
+            votes = np.bincount(lab[blob], minlength=n)
+        if votes.any():
+            core = extra & (lab == votes.argmax())
+        # pieces lying on the body only (none of it over the background): a hand on the hip may
+        # join the arm through the old range; a leg drawn beside the leg (over the background) not
         sizes = np.bincount(lab[extra], minlength=n)
-        tied = np.zeros(n, bool)
-        tied[np.unique(lab[extra & mingparts._dilate(range_s, 1)])] = True
-        big = sizes >= max(1.0, ARM_NEW_SHARE * float(range_s.sum()))
-        keep_ids = tied | big
-        extra[extra] = keep_ids[lab[extra]]
-    extra |= _touching(thin & ~range_s, extra)
-    return range_s | extra
+        on_body = (np.bincount(lab[over_bg], minlength=n) == 0) & (sizes < ARM_JOIN_SHARE * max(1, int(range_s.sum())))
+        on_body_pieces = extra & on_body[np.maximum(lab, 0)] & (lab >= 0)
+    changed = (shift_diff(full, base, mingparts.scaled_px(ARM_SHIFT_PX, w)) >= EDGE_STEP) & (mask > 0)
+    joined = np.zeros(range_s.shape, bool)
+    if core.any():
+        # inside the range the new arm goes on through what the redraw shows there (changed or
+        # not: a black sleeve redrawn over a black sleeve looks unchanged), e.g. a forearm and
+        # a hand on the hip; the other pieces outside are not joined through it
+        reached = _reach(core, core | on_body_pieces | (range_s & (full[:, :, 3] > 0)))
+        joined = reached & range_s
+        core = reached & extra
+    outside = core
+    if core.any():
+        near = mingparts._dilate(core, max(1, mingparts.scaled_px(ARM_NEW_NEAR_PX, w)))
+        outside = core | ((thick | thin) & ~range_s & near)
+    if body is None:
+        return outside, range_s.copy()
+    g = mingparts.scaled_px(ARM_BODY_NEAR_PX, w)
+    under_body = range_s & mingparts._dilate(body, g) & mingparts._erode(mingparts._dilate(body, g), g)
+    drop = range_s & changed & ~joined & ~under_body
+    return outside, range_s & ~drop
 
 
 def arm_seam(full: np.ndarray, base: np.ndarray, ext: np.ndarray, range_s: np.ndarray,
@@ -1050,17 +1137,71 @@ def arm_trace(cand: np.ndarray, mask: np.ndarray, range_s: np.ndarray,
             "seg_white_px": int(kept.sum())}
 
 
-def new_arm_pixels(base: np.ndarray, cand: np.ndarray, mask: np.ndarray, range_s: np.ndarray) -> int:
-    """Size of the biggest 新しく描かれた腕らしいかたまり: inside the redraw mask and away from the old
+def new_arm_blob(base: np.ndarray, cand: np.ndarray, mask: np.ndarray, range_s: np.ndarray) -> np.ndarray:
+    """The biggest 新しく描かれた腕らしいかたまり (bool): inside the redraw mask and away from the old
     arm range, opaque in ``cand`` (after ``clear_white_backdrop``) and changed by the same rule as
     the arm layer (``arm_changed``)."""
     cand = compose.to_rgba(cand)
     away = ~mingparts._dilate(range_s, mingparts.scaled_px(4, base.shape[1]))
     new = arm_changed(base, cand, mask) & (cand[:, :, 3] >= 128) & away
     if not new.any():
-        return 0
+        return new
     lab, n = mingparts._components(new)
-    return int(np.bincount(lab[new], minlength=n).max())
+    return new & (lab == np.bincount(lab[new], minlength=n).argmax())
+
+
+def new_arm_pixels(base: np.ndarray, cand: np.ndarray, mask: np.ndarray, range_s: np.ndarray) -> int:
+    """Size of ``new_arm_blob``."""
+    return int(new_arm_blob(base, cand, mask, range_s).sum())
+
+
+def under_old_arm(base: np.ndarray, full: np.ndarray, range_s: np.ndarray) -> np.ndarray:
+    """体の下 (bool, inside ``range_s``): the pixels of the old arm range that are not the new arm,
+    by the same rule as ``new_arm``: the redraw did not change them (``shift_diff`` under
+    ``EDGE_STEP``, as ``arm_changes``), e.g. the clothes next to the old arm that its range was
+    grown over. Only opaque base pixels: they may then sit in two layers (the layer under the
+    arms and 「基準絵のまま」) and still lay over each other byte for byte. The rest of the range
+    is split by ``new_arm``."""
+    same = shift_diff(full, base, mingparts.scaled_px(ARM_SHIFT_PX, base.shape[1])) < EDGE_STEP
+    return range_s & same & (base[:, :, 3] == 255)
+
+
+def kept_under(folder: str | Path, project: Project, ranges: dict[str, np.ndarray], base: np.ndarray,
+               fulls: dict[tuple[str, str], np.ndarray] | None = None) -> dict[str, np.ndarray]:
+    """Per arm slot with a pose: ``under_old_arm`` in EVERY made variant of it (bool). The hollowed
+    base keeps these pixels (``layer_ranges``) and no pose layer holds them, so with any pose they
+    show from the layer under the arms (「体」, ``sets.ming_stack``). 「基準絵のまま」 still holds
+    them too (opaque: laid over each other byte for byte; with 「体」 off the old arm has no hole).
+    Without a Ming split, or without a made variant: nothing."""
+    out: dict[str, np.ndarray] = {}
+    if mingparts.load_current(folder, project.ming.swap_eyes_brows) is None:
+        return out
+    for s in project.slots:
+        if not is_on_top(s.id) or not ranges[s.id].any():
+            continue
+        keep = None
+        for v in s.variants:
+            if v.id == "default":
+                continue
+            full = (fulls or {}).get((s.id, v.id))
+            if full is None:
+                p = variant_dir(folder, s.id, v.id) / "full.png"
+                if not p.is_file():
+                    continue
+                full = compose.to_rgba(Image.open(p))
+            k = under_old_arm(base, full, ranges[s.id])
+            keep = k if keep is None else keep & k
+        if keep is not None and keep.any():
+            out[s.id] = keep
+    return out
+
+
+def layer_ranges(folder: str | Path, project: Project, ranges: dict[str, np.ndarray], base: np.ndarray,
+                 fulls: dict[tuple[str, str], np.ndarray] | None = None) -> dict[str, np.ndarray]:
+    """The ranges cut out of the base: ``ranges`` without ``kept_under`` (the hollowed base and the
+    pose layers use these; 「基準絵のまま」 keeps the whole range)."""
+    keep = kept_under(folder, project, ranges, base, fulls)
+    return {sid: (r & ~keep[sid]) if sid in keep else r for sid, r in ranges.items()}
 
 
 def arm_drawn(new_px: int, range_s: np.ndarray) -> bool:
@@ -1071,23 +1212,33 @@ def variant_layers(folder: str | Path, project: Project, ranges: dict[str, np.nd
                    base: np.ndarray, fulls: dict[tuple[str, str], np.ndarray] | None = None,
                    masks: dict[tuple[str, str], np.ndarray] | None = None,
                    only: dict[str, str] | None = None,
+                   cut: dict[str, np.ndarray] | None = None,
                    ) -> tuple[dict[str, dict[str, np.ndarray]], dict[tuple[str, str], np.ndarray]]:
     """Every slot's layers ``{slot: {variant: rgba}}`` and the extents ``{(slot, variant): bool}``
     (``only``: just the chosen variant of each slot, 「基準絵のまま」 when missing).
 
     「基準絵のまま」 and every slot but the arms: the picture inside the range. An arm variant:
-    ``layer_extent`` of its full picture (laid over the clothes)."""
+    ``layer_extent`` of its full picture (laid over the clothes).
+
+    ``cut``: ``layer_ranges`` (made here when not given): the pose layers are cut by those, so the
+    pixels the hollowed base keeps under an arm (``kept_under``) are in no pose layer."""
     layers: dict[str, dict[str, np.ndarray]] = {}
     extents: dict[tuple[str, str], np.ndarray] = {}
+    if cut is None:
+        cut = layer_ranges(folder, project, ranges, base, fulls)
+    body = None
+    if any(is_on_top(s.id) for s in project.slots):
+        body = arm_body(mingparts.load_current(folder, project.ming.swap_eyes_brows), base)
     for s in project.slots:
-        r = ranges[s.id]
+        r = cut[s.id]
+        under = ranges[s.id] & ~r  # kept_under: stays in the base under the arm
         layers[s.id] = {}
         for v in s.variants:
             if only is not None and v.id != only.get(s.id, "default"):
                 continue
-            if v.id == "default":
-                layers[s.id][v.id] = compose.default_layer(base, r)
-                extents[(s.id, v.id)] = r
+            if v.id == "default":  # the whole range: kept_under too (opaque, the same bytes as under it)
+                layers[s.id][v.id] = compose.default_layer(base, ranges[s.id])
+                extents[(s.id, v.id)] = ranges[s.id]
                 continue
             vdir = variant_dir(folder, s.id, v.id)
             full = (fulls or {}).get((s.id, v.id))
@@ -1099,8 +1250,10 @@ def variant_layers(folder: str | Path, project: Project, ranges: dict[str, np.nd
                 if mask is None:
                     mask = compose.to_mask(Image.open(vdir / "mask.png"))
                 above = above_arm(ranges, s.id)
-                ext = layer_extent(base, full, mask, r, above)
-                seam = arm_seam(full, base, ext, r, above)
+                ext = layer_extent(base, full, mask, ranges[s.id], above, body) & ~under
+                # the faded band starts at what the layer keeps of the range, never into the rest of it
+                no_seam = ranges[s.id] & ~ext if above is None else above | (ranges[s.id] & ~ext)
+                seam = arm_seam(full, base, ext, r & ext, no_seam)
                 layers[s.id][v.id] = arm_layer(full, ext, r, seam)
                 ext = ext | (seam > 0)  # the faded band lies over the body too
             else:
@@ -1128,11 +1281,15 @@ def cut_variants(folder: str | Path, project: Project, ranges: dict[str, np.ndar
     An arm is laid over the clothes: only what its redraw changed and its layer leaves out counts."""
     out = []
     base = load_base(folder)
+    body = arm_body(mingparts.load_current(folder, project.ming.swap_eyes_brows), base)
     for sid, v, mask, full in _variant_files(folder, project):
         n = int(mask.sum())
         if is_on_top(sid):
-            ext = layer_extent(base, full, mask, ranges[sid], above_arm(ranges, sid))
-            lost = int((arm_changed(base, full, mask) & ~ext).sum())
+            ext = layer_extent(base, full, mask, ranges[sid], above_arm(ranges, sid), body)
+            # over the body the layer under the arms shows the base (the clothes merely repainted
+            # stay out on purpose, new_arm): only what was drawn over the background is lost
+            drawn = (full[:, :, 3] > 0) & (base[:, :, 3] == 0)
+            lost = int((arm_changed(base, full, mask) & ~ext & drawn).sum())
         else:
             lost = int((mask & ~ranges[sid]).sum())
         if n and lost >= CLIP_SHARE * n:
@@ -1173,16 +1330,18 @@ def range_changed_variants(folder: str | Path, project: Project, ranges: dict[st
 
 
 def rebuild_layers(folder: str | Path, project: Project) -> dict[str, np.ndarray]:
-    """Write ``layer.png`` for every variant. Stops on any range overlap (R2.3)."""
+    """Write ``layer.png`` for every variant. Stops on any range overlap (R2.3).
+    Returns the ranges the layers were cut by (``layer_ranges``: cut those out of the base)."""
     folder = Path(folder)
     ranges = slot_ranges(folder, project)
     compose.require_no_overlap(ranges)
     base = load_base(folder)
-    layers, extents = variant_layers(folder, project, ranges, base)
+    cut = layer_ranges(folder, project, ranges, base)
+    layers, extents = variant_layers(folder, project, ranges, base, cut=cut)
     over = extent_overlaps(project, extents)
     if over:
         raise compose.OverlapError(over)
     for s in project.slots:
         for v in s.variants:
             _save_png(compose.to_image(layers[s.id][v.id]), variant_dir(folder, s.id, v.id) / "layer.png")
-    return ranges
+    return cut

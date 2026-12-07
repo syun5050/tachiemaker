@@ -223,13 +223,16 @@ BODY_ID, BODY_LABEL = "body", "体"  # 「シンプル」で腕より下の固�
 BELOW_ARMS: tuple[str, ...] = ("back-hair", "legs", "bottomwear", "clothes", "topwear")
 # 「シンプル」でも「体」にまとめず 1 枚のまま残す、腕より下の固定パーツ（体の前に垂れる横の髪も後ろ髪に入る）
 OWN_LAYER_BELOW: tuple[str, ...] = ("back-hair",)
-ABOVE_ARMS: tuple[str, ...] = ("head", "mouth", "eyebrows", "eyes", "ornament", "front-hair")
+# 腕のフォルダのすぐ下に置く固定パーツ。飾り（髪飾り）は、上げた手が前に来られるように腕より下（ユーザーが決めた）。
+# 固定パーツどうしは重ならないので、ほかの見た目は変わらない
+UNDER_ARMS_TOP: tuple[str, ...] = ("ornament",)
+ABOVE_ARMS: tuple[str, ...] = ("head", "mouth", "eyebrows", "eyes", "front-hair")
 # 「シンプル」で「髪」1 枚にまとめるパーツ（固定パーツどうしは重ならないので見た目は変わらない）
 HAIR_PARTS: tuple[str, ...] = ("back-hair", "front-hair")
-# 「髪」は腕のフォルダより上（今までの前髪の場所、髪飾りのすぐ下）に置く。ユーザーが決めた
+# 「髪」は腕のフォルダより上（今までの前髪の場所、いちばん上）に置く。ユーザーが決めた
 # （腕より下だと、ゆかりで腕が髪のふちにかぶる画素が 180、上だと後ろ髪が腕にかぶる画素が 40）
 HAIR_ID, HAIR_LABEL = "hair", "髪"
-ORNAMENT_LABEL = "髪飾り"  # 「シンプル」の飾り（10 レイヤー版の L1: 髪飾り・チョーカーなど）。いちばん上の 1 枚
+ORNAMENT_LABEL = "髪飾り"  # 「シンプル」の飾り（10 レイヤー版の L1: 髪飾り・チョーカーなど）。腕のフォルダのすぐ下の 1 枚
 
 
 def scaled_area(px: float, width: int) -> int:
@@ -1119,9 +1122,11 @@ def pose_box(run: MingRun, slot_id: str) -> np.ndarray:
     return rows[:, None] & arm_sides(run)[ARM_SLOTS[slot_id]]
 
 
-POSE_KEEP_PARTS: tuple[str, ...] = ("head", "eyes", "eyebrows", "mouth", "front-hair", "ornament")  # never redrawn for a pose
+# 腕のポーズで描き直さないパーツ。飾り（髪飾り）は入れない: 上げた手は飾りより前に来てよく（服と同じ）、
+# PSD でも腕のフォルダは髪飾りより上（UNDER_ARMS_TOP）
+POSE_KEEP_PARTS: tuple[str, ...] = ("head", "eyes", "eyebrows", "mouth", "front-hair")  # never redrawn for a pose
 POSE_HARD_KEEP: tuple[str, ...] = ("head", "eyes", "eyebrows", "mouth")  # 顔の肌・目・眉・口: 腕のポーズで絶対に描かせない
-POSE_RIM_PX = 6  # 前髪・飾りの外側の輪郭から内側この幅（幅 1024 の絵で。幅に比例）は、上げた手が重なってよい
+POSE_RIM_PX = 6  # 前髪の外側の輪郭から内側この幅（幅 1024 の絵で。幅に比例）は、上げた手が重なってよい
 
 
 def pose_mask(run: MingRun, base_alpha: np.ndarray, slot_id: str, feather_px: float,
@@ -1138,7 +1143,7 @@ def pose_mask(run: MingRun, base_alpha: np.ndarray, slot_id: str, feather_px: fl
         hard |= (visible_shares(run)[PART_INDEX[pid]] >= FULL_AT) & seen
     soft = np.isin(own, [PART_INDEX[p] for p in POSE_KEEP_PARTS]) & ~hard
     soft |= (visible_shares(run)[PART_INDEX["front-hair"]] >= FULL_AT) & seen
-    # 上げた手が頭の横に来られるように: 元の絵で透明な所と、前髪・飾りの外側の輪郭の内側の細い帯は描き直してよい
+    # 上げた手が頭の横に来られるように: 元の絵で透明な所と、前髪の外側の輪郭の内側の細い帯は描き直してよい
     rim = scaled_px(POSE_RIM_PX, run.shape[1])
     soft &= ~_dilate(~seen, rim)
     keep = hard | soft
@@ -1170,6 +1175,7 @@ def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], f
         if m is not None:
             face[sid] = m if sid == "eyes" or g(sid) == 0 else np.maximum(m, _grown_weight(m > 0, g(sid), feather_px))
     own_shapes = slot_shapes(run, base_alpha)
+    own_all = owners(run, base_alpha)
     if makes_range(run, "mouth") and own_shapes["mouth"].any():
         gm = g("mouth")
         face["mouth"] = _grown_weight(own_shapes["mouth"], gm, feather_px,
@@ -1184,6 +1190,10 @@ def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], f
             # arm shape only and the new arm is laid over the clothes (parts.layer_extent)
             m = arm_masks(run, feather_px, g(d.id)).get(d.id)
             if m is not None:
+                # 腕の範囲には、owners で腕以外（上着・服・脚・髪など）と決まった画素を入れない: 腕を
+                # 動かしても、その画素は体などのレイヤーの元の絵のまま見える
+                m = m.copy()
+                m[seen & (own_all != PART_INDEX["arms"]) & (own_all >= 0)] = 0
                 wants[d.id] = m
             continue
         if not shapes[d.id].any():
@@ -1455,22 +1465,51 @@ def _nearest_owner(own: np.ndarray) -> np.ndarray:
     return out
 
 
-def part_layers(run: MingRun, hollow: np.ndarray) -> list[tuple[str, str, np.ndarray]]:
+def _off_arms(own: np.ndarray, where: np.ndarray) -> np.ndarray:
+    """``where`` pixels owned by the arms go to the nearest owner under the arms (``BELOW_ARMS``),
+    grown step by step through ``where`` (4 neighbours). A pixel none reaches stays."""
+    arms = PART_INDEX["arms"]
+    todo = where & (own == arms)
+    if not todo.any():
+        return own
+    below = np.isin(own, [PART_INDEX[p] for p in BELOW_ARMS])
+    lab = np.where(below, own, -1)
+    out = own.copy()
+    for _ in range(own.shape[0] + own.shape[1]):
+        grown = lab.copy()
+        for dy, dx in _STEPS:
+            shifted = _shifted(lab, dy, dx, -1)
+            take = (grown < 0) & (shifted >= 0) & todo
+            grown[take] = shifted[take]
+        if np.array_equal(grown, lab):
+            break
+        lab = grown
+    got = todo & (lab >= 0)
+    out[got] = lab[got]
+    return out
+
+
+def part_layers(run: MingRun, hollow: np.ndarray, not_arm: np.ndarray | None = None,
+                ) -> list[tuple[str, str, np.ndarray]]:
     """Split the hollowed base into part layers, BOTTOM to top: ``(part_id, label, rgba)``.
 
     The layers never overlap and together are exactly ``hollow`` (every visible pixel
-    has an owner, ``owners``). Order: ``BELOW_ARMS``, 左腕・右腕, ``ABOVE_ARMS``. Parts
-    this run does not have are left out.
+    has an owner, ``owners``). Order: ``BELOW_ARMS``, ``UNDER_ARMS_TOP``, 左腕・右腕, ``ABOVE_ARMS``. Parts
+    this run does not have are left out. ``not_arm``: pixels that must not go to an arm part
+    (what the hollowed base keeps inside an old arm range, ``parts.kept_under``): they go to
+    the nearest part under the arms (``_off_arms``), so 「体」 shows them under any pose.
     """
     hollow = compose.to_rgba(hollow)
     own = owners(run, hollow[:, :, 3])
+    if not_arm is not None:
+        own = _off_arms(own, not_arm & (hollow[:, :, 3] > 0))
     out: list[tuple[str, str, np.ndarray]] = []
 
     def cut(where: np.ndarray) -> np.ndarray:
         return np.where(where[:, :, None], hollow, np.uint8(0)).astype(np.uint8)
 
     have = set(run.order)
-    for pid in (*BELOW_ARMS, "arms", *ABOVE_ARMS):
+    for pid in (*BELOW_ARMS, *UNDER_ARMS_TOP, "arms", *ABOVE_ARMS):
         if pid not in have:
             continue
         k = PART_INDEX[pid]
@@ -1499,7 +1538,7 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
 
     - "simple": every fixed part under the arms (``BELOW_ARMS``) but the hair becomes one 「体」;
       前髪 and 後ろ髪 (``HAIR_PARTS``, without a folder) become one 「髪」 over the arm folders;
-      飾り is 「髪飾り」 on top. The arms, 頭 and 目・眉・口 stay, but a tiny
+      飾り is 「髪飾り」 just under the arm folders. The arms, 頭 and 目・眉・口 stay, but a tiny
       one (below) goes into its neighbour, keeping the neighbour's name (体・髪・髪飾り・頭 never).
     - "detailed": one layer per part; names of merged parts are joined (「スカート・脚」).
 
@@ -1520,7 +1559,7 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
     def side(pid: str) -> str:
         if pid == HAIR_ID:
             return "above"
-        return "below" if pid in BELOW_ARMS or pid == BODY_ID else "above"
+        return "below" if pid in BELOW_ARMS or pid in UNDER_ARMS_TOP or pid == BODY_ID else "above"
 
     def px(it: list) -> int:
         return int((it[2][:, :, 3] > 0).sum())
@@ -1546,13 +1585,11 @@ def layout_layers(pieces: Sequence[tuple[str, str, np.ndarray]], layout: str,
                 merge(top, it, HAIR_LABEL)
             top[0], top[1] = HAIR_ID, HAIR_LABEL
             items.remove(top)
-            items.append(top)  # over the arm folders, where 前髪 was (under 髪飾り)
-        # 髪飾り: 頭にまとめず 1 枚で、いちばん上（小さくてもとなりにまとめない）
+            items.append(top)  # over the arm folders, where 前髪 was (on top)
+        # 髪飾り: 頭にまとめず 1 枚で、腕のフォルダのすぐ下（part_layers の場所のまま。小さくてもとなりにまとめない）
         orn = find("ornament")
         if orn is not None and "ornament" not in keep:
             orn[1] = ORNAMENT_LABEL
-            items.remove(orn)
-            items.append(orn)
     # A fixed part under SMALL_PART_SHARE of the character goes into the part on its side it
     # touches most (also a part with a folder: fixed layers never overlap). シンプル keeps 頭・前髪.
     stays = ({"head", "front-hair", BODY_ID, HAIR_ID, "ornament", *OWN_LAYER_BELOW}

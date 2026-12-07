@@ -153,7 +153,8 @@ def test_bf16_split_sets_up_its_slots_and_the_simple_psd(tmp_path):
     report = ws.run_check()
     assert report.ok, [(i.name, i.detail) for i in report.failed()]
     top = [l.name for l in PSDImage.open(ws.export().set_dir / "character.psd")]
-    assert top[0] == "体" and top[-2:] == ["髪", "髪飾り"]  # 飾り is a layer of its own, on top
+    assert top[0] == "体" and top[-1] == "髪"  # 飾り is a layer of its own, just under the arm folders (10b)
+    assert top.index("髪飾り") < top.index("顔（肌）")
     assert "顔（肌）" in top and "頭" not in top and "肌（下地）" not in top
     with pytest.raises(ValueError, match="10 枚必要"):
         ws.store_split([Image.fromarray(a, "RGBA") for a in ming_layers(True)], {})

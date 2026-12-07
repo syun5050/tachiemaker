@@ -237,8 +237,8 @@ class Workspace:
             a = np.rint(np.clip(a, 0.0, 1.0) * 255.0).astype(np.uint8)
         out = base.copy()
         out[:, :, 3] = a
-        # ふちの半透明の画素に混ざった元の背景の色（白など）を引く。不透明な画素の色は変わらない
-        out = compose.unmix_backdrop(out, compose.backdrop_colour(base, a))
+        # ふちに混ざった元の背景の色（白など）は、ここでは引かない: PSD を書き出すときに halo.dehalo が
+        # 1 回だけ引く（alpha 255 の画素も、すぐ内側の色とくらべて直す）。ここでも引くと二重になる
         parts.set_base_rgba(self.folder, compose.to_image(out))
         clear = int((a == 0).sum())
         share = 100.0 * clear / a.size
@@ -628,13 +628,14 @@ class Workspace:
         base = parts.load_base(self.folder)
         ranges = parts.slot_ranges(self.folder, self.project)
         compose.require_no_overlap(ranges)
-        hollow = compose.hollow_base(base, ranges)
+        cut = parts.layer_ranges(self.folder, self.project, ranges, base)
+        hollow = compose.hollow_base(base, cut)
         for s in self.project.slots:
             s.variant(selection.get(s.id, "default"))  # raises KeyError for an unknown variant
-        every, _ = parts.variant_layers(self.folder, self.project, ranges, base, only=selection)
+        every, _ = parts.variant_layers(self.folder, self.project, ranges, base, only=selection, cut=cut)
         layers = {s.id: every[s.id][selection.get(s.id, "default")] for s in self.project.slots}
         on_top = [s.id for s in self.project.slots if parts.is_on_top(s.id)]
-        out = compose.compose_combination(hollow, ranges, layers, on_top)
+        out = compose.compose_combination(hollow, cut, layers, on_top)
         return on_background(compose.to_image(out), background)
 
     def run_check(self) -> combos.ProjectCheck:

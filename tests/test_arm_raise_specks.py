@@ -105,15 +105,16 @@ def test_layer_extent_drops_small_far_changes_but_keeps_joined_and_big_ones():
     r = np.zeros((h, w), bool)
     r[40:60, 10:20] = True  # old arm: 200 px, 20% = 40 px
     full = base.copy()
-    full[48:53, 20:30, 0] = 200  # a thick piece joined to the arm range
+    full[48:53, 20:30, 0] = 200  # a thick piece tied to the arm range only (repainted clothes): out (10b)
     full[90, 90, 0] = 200  # a far speck
-    full[5:15, 60:70, 0] = 200  # a big new piece (100 px)
+    full[5:15, 60:70, 0] = 200  # a big new piece (100 px): the new arm
+    full[15:19, 60:63, 0] = 200  # a thin bit right next to it (a sleeve root): in
     full[80, 50, 0] = 200  # another far speck
     full[58, 20:40, 0] = 200  # a thin line joined to the arm range only: not an arm
     mask = np.full((h, w), 255, np.uint8)
     ext = parts.layer_extent(base, full, mask, r, None)
-    assert ext[50, 25] and ext[10, 65]
-    assert not ext[80, 50] and not ext[90, 90] and not ext[58, 30]
+    assert ext[10, 65] and ext[16, 61] and r.sum() + 100 <= ext.sum()
+    assert not ext[50, 25] and not ext[80, 50] and not ext[90, 90] and not ext[58, 30]
     ext_all = r | (np.abs(full.astype(int) - base).max(axis=2) >= parts.EDGE_STEP)
     assert ext.sum() < ext_all.sum()
 

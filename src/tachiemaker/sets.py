@@ -550,23 +550,45 @@ def build_export_spec(folder: str | Path, project) -> "ExportSpec":
     from . import parts as pt
     from .export import ExportSpec, SlotSpec, VariantSpec
 
+    from . import halo
+
     folder = Path(folder)
     ranges = pt.rebuild_layers(folder, project)  # raises OverlapError
     base = pt.load_base(folder)
-    hollow = cp.to_image(cp.hollow_base(base, ranges))
+    # 白い縁を消す: the base once (every layer cut from it takes these pixels, so they still lay
+    # over each other byte for byte), each redrawn layer on its own; outer rim only
+    clear = base[:, :, 3] == 0
+    bg = pt.old_backdrop(folder, base)
+    clean = dehaloed_base(folder, project, base)
+
+    def from_base(img: np.ndarray) -> np.ndarray:
+        return np.where((img[:, :, 3] > 0)[:, :, None], clean, np.uint8(0)).astype(np.uint8)
+
+    hollow = cp.to_image(from_base(cp.hollow_base(base, ranges)))
     slots = []
     for s in project.slots:
-        variants = [
-            VariantSpec(v.id, v.label,
-                        Image.open(pt.variant_dir(folder, s.id, v.id) / "layer.png").convert("RGBA"))
-            for v in s.variants
-        ]
+        variants = []
+        for v in s.variants:
+            layer = cp.to_rgba(Image.open(pt.variant_dir(folder, s.id, v.id) / "layer.png"))
+            layer = from_base(layer) if v.id == "default" else halo.dehalo(layer, clear, bg)
+            variants.append(VariantSpec(v.id, v.label, cp.to_image(layer)))
         slots.append(SlotSpec(s.id, s.label, variants, "default"))
     stack = ming_stack(folder, project, np.asarray(hollow))
     if stack is not None:  # parts PSD: a slot without variants stays inside its part layer (R2.1)
         used = set(pt.used_slots(project))
         slots = [s for s in slots if s.id in used]
     return ExportSpec((base.shape[1], base.shape[0]), hollow, slots, stack)
+
+
+def dehaloed_base(folder: Path, project, base: np.ndarray) -> np.ndarray:
+    """The base with the white rim taken out (``halo.dehalo``, outer rim only), as the PSD uses it."""
+    from . import halo
+    from . import mingparts as mp
+    from . import parts as pt
+
+    run = mp.load_current(folder, project.ming.swap_eyes_brows)
+    return halo.dehalo(base, base[:, :, 3] == 0, pt.old_backdrop(folder, base),
+                       None if run is None else mp.owners(run, base[:, :, 3]))
 
 
 def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = None):
@@ -589,7 +611,13 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
     underlay = face_underlay(folder, project, run, hollow)
     if underlay is not None:
         keep.add("head")  # the 肌の下地 is put into 顔（肌）: that layer must stay where it is
-    pieces = mp.layout_layers(mp.part_layers(run, hollow), layout or project.ming.part_layout, keep)
+    # what the hollowed base keeps inside an old arm range (parts.kept_under) is not an arm part
+    ranges = pt.slot_ranges(folder, project)
+    not_arm = np.zeros(np.asarray(hollow).shape[:2], bool)
+    for sid in mp.ARM_SLOTS:
+        if sid in ranges:
+            not_arm |= ranges[sid]
+    pieces = mp.layout_layers(mp.part_layers(run, hollow, not_arm), layout or project.ming.part_layout, keep)
     present = {pid for pid, _, _ in pieces}
     placed: dict[str, list[str]] = {}
     for s in exported:
@@ -716,7 +744,7 @@ def export_project(folder: str | Path, project, out_dir: str | Path | None = Non
         except cp.OverlapError as exc:
             raise ExportError(str(exc)) from exc
         fp = fingerprint(
-            PIPELINE_VERSION, "set-v2", project.name,
+            PIPELINE_VERSION, "set-v3", project.name,  # v3: 白い縁を消す (halo) at export
             [(s.id, s.label, [(v.id, v.label, sha256_file(folder / "slots" / s.id / v.id / "layer.png"))
                               for v in s.variants]) for s in project.slots],
             project.style.model_dump(mode="json"),

@@ -108,7 +108,7 @@ def test_face_skin_is_one_layer_and_no_hole_with_every_face_folder_off(tmp_path)
     ws = make_ws(tmp_path, mouth=True)
     for sid in ("eyes", "eyebrows", "mouth"):
         _use(ws, sid)
-    base = parts.load_base(tmp_path)
+    base = sets.dehaloed_base(tmp_path, ws.project, parts.load_base(tmp_path))  # request 10: the PSD uses the base with the white rim taken out (halo)
     seen = base[:, :, 3] > 0
     for layout in mingparts.LAYOUTS:
         ws.set_part_layout(layout)
@@ -141,7 +141,7 @@ def test_simple_keeps_back_hair_apart_from_the_body(tmp_path):
     bh = own == mingparts.PART_INDEX["back-hair"]
     assert (hair[:, :, 3] > 0).sum() > 0 and not ((body[:, :, 3] > 0) & bh).any()
     assert not ((hair[:, :, 3] > 0) & (body[:, :, 3] > 0)).any()
-    base = parts.load_base(tmp_path)
+    base = sets.dehaloed_base(tmp_path, ws.project, parts.load_base(tmp_path))  # request 10: the PSD uses the base with the white rim taken out (halo)
     shown = _stack_picture(spec)
     seen = base[:, :, 3] > 0
     assert np.array_equal(shown[seen], base[seen]) and np.array_equal(shown[:, :, 3], base[:, :, 3])

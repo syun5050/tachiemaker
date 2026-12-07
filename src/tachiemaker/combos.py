@@ -513,7 +513,9 @@ def check_project(folder, project) -> ProjectCheck:
     ming = mp.load_current(folder, project.ming.swap_eyes_brows)
     ranges = pt.slot_ranges(folder, project)  # the same ranges the PSD uses
     overlaps = cp.find_overlaps(ranges)
-    layers, extents = ({}, {}) if overlaps else pt.variant_layers(folder, project, ranges, base, fulls, masks)
+    # the layers are cut by these (an arm's range without the clothes it was grown over: kept_under)
+    lr = ranges if overlaps else pt.layer_ranges(folder, project, ranges, base, fulls)
+    layers, extents = ({}, {}) if overlaps else pt.variant_layers(folder, project, ranges, base, fulls, masks, cut=lr)
     # the arms are laid over the clothes: what they cover is compared after stacking (below);
     # only 右腕 and 左腕 covering each other stops here
     overlaps = overlaps or pt.extent_overlaps(project, extents)
@@ -546,9 +548,9 @@ def check_project(folder, project) -> ProjectCheck:
         items.append(CheckItem("全組の合成", False, "重なりがあるため合成できません"))
         return ProjectCheck(items, total, overlaps)
 
-    hollow = cp.hollow_base(base, ranges)
+    hollow = cp.hollow_base(base, lr)
     cut0 = np.zeros((h, w), dtype=bool)
-    for r in ranges.values():
+    for r in lr.values():
         cut0 |= r
     on_top = [s.id for s in project.slots if pt.is_on_top(s.id)]
     fails: list[str] = []
@@ -557,7 +559,7 @@ def check_project(folder, project) -> ProjectCheck:
     for ids in itertools.product(*pools):
         n += 1
         sel = {s.id: i for s, i in zip(project.slots, ids)}
-        out = cp.compose_combination(hollow, ranges, {sid: layers[sid][vid] for sid, vid in sel.items()}, on_top)
+        out = cp.compose_combination(hollow, lr, {sid: layers[sid][vid] for sid, vid in sel.items()}, on_top)
         cut = cut0.copy()
         for sid in on_top:  # an arm laid over the clothes changes them where it lies
             cut |= extents[(sid, sel[sid])]
@@ -570,6 +572,9 @@ def check_project(folder, project) -> ProjectCheck:
         from . import sets as st
 
         mouth = "（口はほぼ空なので塗ったマスク）" if ming.meta.get("mouth_almost_empty") else ""
+        # the PSD's fixed layers come from the base with the white rim taken out (halo): the same here
+        clean = st.dehaloed_base(folder, project, base)
+        hollow = np.where((hollow[:, :, 3] > 0)[:, :, None], clean, np.uint8(0)).astype(np.uint8)
         # 顔（肌） also holds the 肌の下地, which only fills the cut-out 目・眉・口 ranges
         under = st.face_underlay(folder, project, ming, hollow)
         want = hollow.copy()

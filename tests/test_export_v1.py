@@ -92,7 +92,8 @@ def test_default_selection_psd_equals_base(tmp_path):
     ref = export.reference_state(spec, spec.default_selection())
     # the PSD is made from the cleaned base (土台のゴミ: faint pixels and specks are transparent)
     base = compose.to_image(parts.load_base(tmp_path))
-    assert max(export.max_diff_on_backgrounds(ref, base).values()) <= 1
+    clean = compose.to_image(sets.dehaloed_base(tmp_path, p, parts.load_base(tmp_path)))  # request 10: white rim taken out (halo)
+    assert max(export.max_diff_on_backgrounds(ref, clean).values()) <= 1
     raw = np.asarray(Image.open(tmp_path / "base" / "base_rgba.png").convert("RGBA"))
     gone = parts.speck_mask(tmp_path)
     assert parts.base_specks(tmp_path) == int(gone.sum())

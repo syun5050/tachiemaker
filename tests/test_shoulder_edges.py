@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from tachiemaker import compose, mingparts, parts, sets
+from tachiemaker import compose, halo, mingparts, parts, sets
 
 from test_ming_v1 import make_ws
 from test_part_ranges import _stack_picture, _use
@@ -121,9 +121,15 @@ def test_plain_arms_unchanged_and_simple_has_one_hair_and_ornament_layer(tmp_pat
     spec = sets.build_export_spec(tmp_path, ws.project)
     names = [it.label for it in spec.stack if it.kind == "pixel"]
     assert names.count(mingparts.HAIR_LABEL) == 1 and "前髪" not in names and "後ろ髪" not in names
-    seen = base[:, :, 3] > 0
-    shown = _stack_picture(spec)  # every default (both arms 「基準絵のまま」): the base, byte for byte
-    assert np.array_equal(shown[seen], base[seen]) and np.array_equal(shown[:, :, 3], base[:, :, 3])
+    # every default (both arms 「基準絵のまま」): the base with the white rim taken out (halo, 依頼文 10),
+    # byte for byte; away from the outer rim the base itself
+    want = halo.dehalo(base, base[:, :, 3] == 0, parts.old_backdrop(tmp_path, base),
+                       mingparts.owners(ws.ming(), base[:, :, 3]))
+    seen = want[:, :, 3] > 0
+    shown = _stack_picture(spec)
+    assert np.array_equal(shown[seen], want[seen]) and np.array_equal(shown[:, :, 3], want[:, :, 3])
+    rim = mingparts._dilate(base[:, :, 3] == 0, max(1, mingparts.scaled_px(halo.HALO_RIM_PX, base.shape[1])) * halo.HALO_PASSES)
+    assert np.array_equal(shown[~rim & seen], base[~rim & seen])
 
 
 def test_layout_hair_and_ornament_rules():
@@ -135,10 +141,12 @@ def test_layout_hair_and_ornament_rules():
     img["ornament"][0:2, 40:45, 3] = 255  # 10 px: far under SMALL_PART_SHARE, still its own layer
     img["front-hair"][0:10, 10:90, 3] = 255
     img["front-hair"][0:2, 40:45, 3] = 0
-    pieces = [(p, mingparts.PART_BY_ID[p].label, img[p]) for p in ("back-hair", "clothes", "head", "ornament", "front-hair")]
+    pieces = [(p, mingparts.PART_BY_ID[p].label, img[p]) for p in ("back-hair", "clothes", "ornament", "head", "front-hair")]
     out = mingparts.layout_layers(pieces, "simple")
     names = [label for _, label, _ in out]
-    assert names[-1] == mingparts.ORNAMENT_LABEL and names.count(mingparts.HAIR_LABEL) == 1
+    # 髪飾り is under the arm folders now (10b): just above the layers under the arms, 髪 on top
+    assert names[-1] == mingparts.HAIR_LABEL and names.count(mingparts.HAIR_LABEL) == 1
+    assert names.index(mingparts.ORNAMENT_LABEL) < names.index("頭")
     a = sum((im[:, :, 3] > 0).astype(int) for _, _, im in out)
     assert a.max() == 1 and (a == sum((im[:, :, 3] > 0).astype(int) for _, _, im in pieces)).all()
     kept = [label for _, label, _ in mingparts.layout_layers(pieces, "simple", keep={"front-hair"})]

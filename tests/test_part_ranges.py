@@ -117,6 +117,7 @@ def test_eye_folder_off_leaves_skin_and_all_default_is_the_base(tmp_path):
     assert names.count(mingparts.HEAD_LAYER_LABEL) == 1
     base = parts.load_base(tmp_path)
     shown = _stack_picture(spec)
+    base = sets.dehaloed_base(tmp_path, ws.project, parts.load_base(tmp_path))  # request 10: the PSD uses the base with the white rim taken out (halo)
     seen = base[:, :, 3] > 0
     assert np.array_equal(shown[seen], base[seen]) and np.array_equal(shown[:, :, 3], base[:, :, 3])
     off = _stack_picture(spec, hide="eyes")
@@ -182,6 +183,7 @@ def test_pose_arms_keep_topwear_skirt_and_front_hair_in_the_psd_and_sit_above_th
     assert layer[50, 32, 3] > 0 and not ranges["right-arm"][50, 32]  # the new arm is laid over the topwear
     assert layer[12, 32, 3] == 0 and layer[30, 36, 3] == 0  # never over the front hair or the face
     shown = _stack_picture(spec)  # every slot at 「基準絵のまま」: the base, pixel for pixel
+    base = sets.dehaloed_base(tmp_path, ws.project, parts.load_base(tmp_path))  # request 10: the PSD uses the base with the white rim taken out (halo)
     seen = base[:, :, 3] > 0
     assert np.array_equal(shown[seen], base[seen]) and np.array_equal(shown[:, :, 3], base[:, :, 3])
     check = ws.run_check()
@@ -225,6 +227,7 @@ def test_brows_off_leaves_no_hole_in_the_front_hair(tmp_path):
     assert (np.abs(off[under][:, :3].astype(int) - np.array((20, 60, 60))).max(axis=1) <= 10).all()  # hair colour
     assert (off[brow & (base[:, :, 3] == 255), 3] == 255).all()
     shown = _stack_picture(spec)  # brows on (「基準絵のまま」): the base
+    base = sets.dehaloed_base(tmp_path, ws.project, parts.load_base(tmp_path))  # request 10: the PSD uses the base with the white rim taken out (halo)
     seen = base[:, :, 3] > 0
     assert np.array_equal(shown[seen], base[seen]) and np.array_equal(shown[:, :, 3], base[:, :, 3])
 
