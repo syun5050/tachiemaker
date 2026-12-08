@@ -117,7 +117,9 @@ def test_both_arms_off_leave_no_hole_and_the_old_arm_is_gone(tmp_path):
     body = _body(tmp_path, ws, base, plans)
     plan = plans["right-arm"]
     old = (ws.ming().layers["topwear"][:, :, 3] >= 128) & plan.range & ~plan.sleeve  # the flap goes with the arm
-    assert old[50:70, 20:28].all()
+    # 依頼 12: here Ming's topwear lies over the arm and gives the picture's colour, and the candidate still
+    # shows it (it did not move with the arm): it is not cut out of the body (R5, R6); the body still shows it
+    assert not plan.range[50:70, 20:28].any()
     assert (body[old][:, 3] > 0).all()  # under the old arm: Ming's topwear, no hole
     assert (body[50:70, 20:28, :3] == COAT).all()  # not the old sleeve
     assert not (body[44:50, 20:28, 3] > 0).any() or (body[44:50, 20:28, :3] == COAT).all()
@@ -143,7 +145,7 @@ def test_default_looks_like_the_base(tmp_path):
     shown = compose.over(body, plans["right-arm"].layers["default"])
     r = plans["right-arm"].range
     inner = r & (ws.ming().layers["arms"][:, :, 3] >= mingarms.INNER_ALPHA) & (base[:, :, 3] >= 250)
-    assert inner.sum() > 200
+    assert inner.sum() > 100  # 依頼 12: the arm under the topwear is no longer in the range (128 px are left)
     assert np.array_equal(shown[inner], base[inner])  # inside the arm: the base byte for byte
     diff = np.abs(shown.astype(int) - base.astype(int)).max(axis=2)
     assert diff[~r].max() == 0 and diff[r].mean() < 8  # elsewhere untouched, the rim close

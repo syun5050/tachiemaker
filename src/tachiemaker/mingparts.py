@@ -914,6 +914,42 @@ def hand_pixels(run: MingRun) -> np.ndarray:
     return core & (dist <= HAND_COLOR_DIST)
 
 
+# 色で見る「腕ではない」画素（依頼 12, R5）: Ming が同じ物を腕レイヤーと服のレイヤーの両方に入れたとき、
+# 絵の色を出しているのは服のほう。服のレイヤー（濃さ COLOUR_LAYER_ALPHA 以上）の色が絵の色と parts.EDGE_STEP 未満の差で、
+# 腕レイヤーの色は EDGE_STEP 以上違う画素は、腕ではない（ずんだもんの手の横の緑の服で 4,338 画素。ゆかりの黒い袖では 0）
+COLOUR_LAYER_ALPHA = 128
+# 上の画素の塊（8 連結）がこの面積（幅 1024 の絵で。幅の 2 乗に比例）より小さいと、色のたまたまの一致として無視する
+COLOUR_PIECE_PX = MOTTLE_ISLAND_PX
+
+
+def colour_not_arm(run: MingRun, picture: np.ndarray) -> np.ndarray:
+    """R5 (bool): pixels whose colour Ming's clothes layer gives (``BELOW_ARMS`` without the hair,
+    ``COLOUR_LAYER_ALPHA`` or more) and its arm layer does not; pieces smaller than
+    ``COLOUR_PIECE_PX`` (scaled) left out. Only the arm-owned ones of it matter to the callers."""
+    from .parts import EDGE_STEP  # parts imports this module
+
+    key = ("colour_not_arm", hashlib.sha1(np.ascontiguousarray(picture)).hexdigest())
+    if key in run._cache:
+        return run._cache[key]
+    rgb = picture[:, :, :3].astype(np.int16)
+    arm = np.abs(run.layers["arms"][:, :, :3].astype(np.int16) - rgb).max(axis=2) >= EDGE_STEP
+    same = np.zeros(run.shape, bool)
+    for pid in BELOW_ARMS:
+        if pid in HAIR_PARTS or pid not in run.order:
+            continue
+        lay = run.layers[pid]
+        same |= (lay[:, :, 3] >= COLOUR_LAYER_ALPHA) & (np.abs(lay[:, :, :3].astype(np.int16) - rgb).max(axis=2) < EDGE_STEP)
+    out = same & arm & (picture[:, :, 3] > 0)
+    # the arm's own soft rim (Ming's arm under 0.5) shows the clothes through it: that is R1's, not this
+    out &= run.layers["arms"][:, :, 3] >= COLOUR_LAYER_ALPHA
+    if out.any():
+        lab, n = _regions(np.zeros(out.shape, np.int32), out, eight=True)
+        small = np.bincount(lab[out], minlength=n) < scaled_area(COLOUR_PIECE_PX, run.shape[1])
+        out[out] = ~small[lab[out]]
+    run._cache[key] = out
+    return out
+
+
 def scaled_px(px: float, width: int) -> int:
     """A growth given for a ``GROW_REF_WIDTH`` wide picture, at this picture's width."""
     return int(round(float(px) * width / GROW_REF_WIDTH))
@@ -1154,7 +1190,7 @@ def pose_mask(run: MingRun, base_alpha: np.ndarray, slot_id: str, feather_px: fl
 
 
 def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float,
-               ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+               picture: np.ndarray | None = None) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """``(wants, shapes)``: each Ming slot's range weights before other slots are
     taken into account (uint8), and its 形 (bool). ``grows`` are pixels at this width."""
     def g(sid: str) -> int:
@@ -1194,6 +1230,8 @@ def slot_wants(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], f
                 # 動かしても、その画素は体などのレイヤーの元の絵のまま見える
                 m = m.copy()
                 m[seen & (own_all != PART_INDEX["arms"]) & (own_all >= 0)] = 0
+                if picture is not None:  # 依頼 12 R5: 服のレイヤーが色を出している画素も入れない
+                    m[seen & colour_not_arm(run, picture)] = 0
                 wants[d.id] = m
             continue
         if not shapes[d.id].any():
@@ -1269,12 +1307,13 @@ def resolve_ranges(wants: Mapping[str, np.ndarray], shapes: Mapping[str, np.ndar
 
 
 def ming_ranges(run: MingRun, base_alpha: np.ndarray, grows: Mapping[str, int], feather_px: float,
-                used: Sequence[str]) -> dict[str, np.ndarray]:
-    """Range weights (uint8) of the used slots Ming makes (what the PSD cuts out)."""
+                used: Sequence[str], picture: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    """Range weights (uint8) of the used slots Ming makes (what the PSD cuts out). ``picture``:
+    the base (RGBA), for ``colour_not_arm``."""
     used = [s for s in used if makes_range(run, s)]
     if not used:
         return {}
-    wants, shapes = slot_wants(run, base_alpha, grows, feather_px)
+    wants, shapes = slot_wants(run, base_alpha, grows, feather_px, picture)
     return resolve_ranges(wants, shapes, used)
 
 
@@ -1467,12 +1506,14 @@ def _nearest_owner(own: np.ndarray) -> np.ndarray:
 
 def _off_arms(own: np.ndarray, where: np.ndarray) -> np.ndarray:
     """``where`` pixels owned by the arms go to the nearest owner under the arms (``BELOW_ARMS``),
-    grown step by step through ``where`` (4 neighbours). A pixel none reaches stays."""
+    grown step by step through ``where`` (4 neighbours). A pixel none reaches that way takes the
+    nearest such owner across the canvas (it stays an arm pixel only when there is none)."""
     arms = PART_INDEX["arms"]
     todo = where & (own == arms)
     if not todo.any():
         return own
-    below = np.isin(own, [PART_INDEX[p] for p in BELOW_ARMS])
+    # 後ろ髪は「シンプル」で腕より上の「髪」に入るので使わない（腕のポーズの上に元の絵の画素が出てしまう）
+    below = np.isin(own, [PART_INDEX[p] for p in BELOW_ARMS if p not in HAIR_PARTS])
     lab = np.where(below, own, -1)
     out = own.copy()
     for _ in range(own.shape[0] + own.shape[1]):
@@ -1486,6 +1527,22 @@ def _off_arms(own: np.ndarray, where: np.ndarray) -> np.ndarray:
         lab = grown
     got = todo & (lab >= 0)
     out[got] = lab[got]
+    rest = todo & ~got
+    if rest.any():  # 依頼 12: not reached through ``where``: the nearest part under the arms anywhere
+        far = np.where(below, own, -1)
+        for _ in range(own.shape[0] + own.shape[1]):
+            if (far[rest] >= 0).all():
+                break
+            grown = far.copy()
+            for dy, dx in _STEPS:
+                shifted = _shifted(far, dy, dx, -1)
+                take = (grown < 0) & (shifted >= 0)
+                grown[take] = shifted[take]
+            if np.array_equal(grown, far):
+                break
+            far = grown
+        got = rest & (far >= 0)
+        out[got] = far[got]
     return out
 
 

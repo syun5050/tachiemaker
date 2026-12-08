@@ -48,6 +48,15 @@ SLEEVE_NEAR_PX = mp.ARM_GROW_PX
 FILL_PARTS: tuple[str, ...] = tuple(p for p in mp.BELOW_ARMS if p not in mp.HAIR_PARTS)
 # 抜く範囲に入れてよい持ち主（腕と、腕の下を埋めるパーツ）。顔・髪・飾りの画素はそのレイヤーに残す
 CUT_OWNERS: tuple[str, ...] = ("arms", *FILL_PARTS)
+# 依頼 12 R1: 腕に取るのは持ち主が腕の画素と、そこからこの距離（幅 1024 の絵で。幅に比例）以内の、Ming の腕が
+# うっすら（ALPHA_MIN 以上）付いた画素（ふちの半透明）だけ。持ち主が服で腕がうっすらの画素は、腕から離れていれば取らない
+ARM_RIM_PX = 3
+# 依頼 12 R2: 腕のレイヤーの塊（8 連結）のうち、いちばん大きい塊（腕の本体）からこの距離（幅 1024 の絵で。幅に比例）
+# 以内に無く（腕より上のパーツ、髪などを通ってつながるのは「つながっている」）、本体のこの割合より小さい塊は腕に入れない
+ARM_LINK_PX = 2
+ARM_PIECE_SHARE = 0.2
+# 腕ではない画素（R5・R6）の間に残った、この距離（幅 1024 の絵で。幅に比例）の 2 倍より細い隙間（飾りの線・点）も腕ではない
+NOT_ARM_CLOSE_PX = 3
 TIME_NOTE = "約 8 分半"  # BF16 版 1 回の時間の目安（手順 0b で 504.8 秒）
 NOT_YET_NOTE = f"この腕はまだ Ming で分けていません（{TIME_NOTE}）"
 GPU_NOTE = f"GPU（VRAM 約 23 GB）を使います。候補 1 つにつき {TIME_NOTE}かかります"
@@ -184,6 +193,8 @@ class ArmPlan:
     range: np.ndarray  # bool: what is cut out of the base for this arm
     layers: dict[str, np.ndarray] = field(default_factory=dict)  # variant id -> RGBA (with "default")
     sleeve: np.ndarray | None = None  # bool: clothes that moved with the arm (``sleeve_gone``)
+    left: np.ndarray | None = None  # bool: arm-owned pixels of this side the arm does not take (stay in the body)
+    dropped: dict[str, list[int]] = field(default_factory=dict)  # R2: layer -> [pieces, pixels] left out
 
 
 def _side_alpha(run: mp.MingRun, side_name: str) -> np.ndarray:
@@ -215,15 +226,32 @@ def _grow_square(mask: np.ndarray, px: int) -> np.ndarray:
     return out
 
 
-def sleeve_gone(run: mp.MingRun, cands: Mapping[str, mp.MingRun], side_name: str) -> np.ndarray:
+def sleeve_gone(run: mp.MingRun, cands: Mapping[str, mp.MingRun], side_name: str,
+                folder: str | Path | None = None, slot_id: str | None = None,
+                base: np.ndarray | None = None) -> np.ndarray:
     """腕と一緒に動いた服 (bool): on this arm's side, where the base's Ming clothes are
-    ``GONE_ALPHA`` or more and EVERY pose candidate's Ming clothes are under it. Pieces smaller
-    than ``SLEEVE_ISLAND_PX`` (scaled) are left out. No candidate: nothing."""
+    ``GONE_ALPHA`` or more and the pose candidates say they are gone (clothes under it). Pieces
+    smaller than ``SLEEVE_ISLAND_PX`` (scaled) are left out. No candidate: nothing.
+
+    依頼 12 R3: with ``folder``/``slot_id``/``base`` a candidate does not count (「分からない」) where
+    its new arm covers the pixel (arm ``GONE_ALPHA`` or more), outside its redraw mask, where
+    another layer of its split (not the arm, not the background) is ``GONE_ALPHA`` or more, or
+    where its picture has the base's colour (``parts.EDGE_STEP``). A pixel no candidate can tell
+    about is not gone; one is gone when every candidate that can tell says so."""
     if not cands:
         return np.zeros(run.shape, bool)
     gone = (_clothes_alpha(run) >= GONE_ALPHA) & mp.arm_sides(run)[side_name]
-    for c in cands.values():
-        gone &= _clothes_alpha(c) < GONE_ALPHA
+    told = np.zeros(run.shape, bool)
+    for vid, c in cands.items():
+        says_gone = _clothes_alpha(c) < GONE_ALPHA
+        if folder is None or base is None:
+            gone &= says_gone
+            told[:] = True
+            continue
+        unknown = _unknown(c, variant_dir(folder, slot_id, vid), base)
+        gone &= says_gone | unknown
+        told |= ~unknown
+    gone &= told
     r = max(1, mp.scaled_px(SLEEVE_THIN_PX, run.shape[1]))
     # opening: thin lines (Ming's outline moved a little) have no core and go, also where they hang
     # from a real piece; the square growth gives a piece its corners back
@@ -240,6 +268,96 @@ def sleeve_gone(run: mp.MingRun, cands: Mapping[str, mp.MingRun], side_name: str
         small = sizes < mp.scaled_area(SLEEVE_ISLAND_PX, run.shape[1])
         gone[gone] = ~small[lab[gone]]
     return gone
+
+
+def _unknown(c: mp.MingRun, vdir: Path, base: np.ndarray) -> np.ndarray:
+    """R3: where candidate ``c`` cannot tell whether the base's clothes are gone (bool)."""
+    from .parts import EDGE_STEP  # parts imports this module
+
+    full = compose.to_rgba(Image.open(vdir / "full.png"))
+    mask = compose.to_mask(Image.open(vdir / "mask.png"))
+    out = c.layers["arms"][:, :, 3] >= GONE_ALPHA  # hidden by the new arm, not gone
+    out |= mask == 0  # not redrawn: the picture is the base there
+    for pid in c.order:  # still there, as another part
+        if pid not in ("arms", "background", *FILL_PARTS):
+            out |= c.layers[pid][:, :, 3] >= GONE_ALPHA
+    out |= np.abs(full.astype(np.int16) - base.astype(np.int16)).max(axis=2) < EDGE_STEP  # the same colour
+    return out
+
+
+def other_splits_not_arm(folder: str | Path, project: Any, base: np.ndarray) -> np.ndarray:
+    """R6 (bool): pixels some pose candidate's Ming split (of either arm) sees unchanged (its
+    picture within ``parts.EDGE_STEP`` of the base, RGBA) and gives to a part other than the arm
+    (its owner, ``mp.owners``: e.g. an ornament Ming puts in front of the arm there): Ming itself is
+    not sure they are the arm, so the arm does not take them, as it never takes the base's own
+    ornament owners (R4). Pieces smaller than ``mp.COLOUR_PIECE_PX`` (scaled) left out."""
+    from .parts import EDGE_STEP  # parts imports this module
+
+    out = np.zeros(base.shape[:2], bool)
+    arms = mp.PART_INDEX["arms"]
+    for sid in mp.ARM_SLOTS:
+        try:
+            cands = _cands(folder, project, sid)
+        except KeyError:
+            continue
+        for vid, c in cands.items():
+            full = compose.to_rgba(Image.open(variant_dir(folder, sid, vid) / "full.png"))
+            same = np.abs(full.astype(np.int16) - base.astype(np.int16)).max(axis=2) < EDGE_STEP
+            own = mp.owners(c, full[:, :, 3])
+            out |= same & (full[:, :, 3] > 0) & (own >= 0) & (own != arms)
+    # 元の絵の Ming に、そこで腕の下の服・脚（FILL_PARTS）か飾りが GONE_ALPHA 以上ある画素だけ: 下に何も無い所
+    # （肩の肌など）は腕のほかに何も無いので腕のまま（ゆかりの左肩を、右腕の候補の Ming が「服」と言った）
+    under = np.zeros(base.shape[:2], bool)
+    run = mp.load_current(folder, project.ming.swap_eyes_brows)
+    if run is not None:
+        for pid in (*FILL_PARTS, "ornament"):
+            if pid in run.order:
+                under |= run.layers[pid][:, :, 3] >= GONE_ALPHA
+    out &= under
+    if out.any():
+        lab, n = mp._regions(np.zeros(out.shape, np.int32), out, eight=True)
+        small = np.bincount(lab[out], minlength=n) < mp.scaled_area(mp.COLOUR_PIECE_PX, base.shape[1])
+        out[out] = ~small[lab[out]]
+    return out
+
+
+def not_arm(folder: str | Path, project: Any, run: mp.MingRun, base: np.ndarray) -> np.ndarray:
+    """Base pixels Ming gives to the arm that are not the arm (bool): R5 (``mp.colour_not_arm``)
+    and R6 (``other_splits_not_arm``), closed by ``NOT_ARM_CLOSE_PX`` (the outlines and specks
+    left between them belong to the same thing). They stay in the body (``sets.ming_stack``)."""
+    out = mp.colour_not_arm(run, base) | other_splits_not_arm(folder, project, base)
+    r = mp.scaled_px(NOT_ARM_CLOSE_PX, base.shape[1])
+    if r > 0 and out.any():
+        out |= mp._erode(mp._dilate(out, r), r) & (base[:, :, 3] > 0)
+    # only where Ming shows its arm GONE_ALPHA or more: the arm's own soft rim shows what is under it
+    # (another split gives it to the clothes), and R1 keeps it next to what stays the arm
+    return out & (run.layers["arms"][:, :, 3] >= GONE_ALPHA)
+
+
+def drop_pieces(mask: np.ndarray, bridge: np.ndarray) -> tuple[np.ndarray, int, int]:
+    """R2: ``mask`` without its 8-neighbour pieces that are away from the biggest one (the arm's
+    本体: not within ``ARM_LINK_PX``, scaled, also counting a path through ``bridge``, the pixels
+    of the parts above the arm, e.g. a lock of hair over it) and smaller than ``ARM_PIECE_SHARE``
+    of it. ``(kept, pieces dropped, pixels dropped)``."""
+    if not mask.any():
+        return mask, 0, 0
+    lab, n = mp._regions(np.zeros(mask.shape, np.int32), mask, eight=True)
+    if n < 2:
+        return mask, 0, 0
+    sizes = np.bincount(lab[mask], minlength=n)
+    main = int(np.argmax(sizes))
+    link = max(1, mp.scaled_px(ARM_LINK_PX, mask.shape[1]))
+    joined = _grow_square(mask, link) | bridge
+    jl, _ = mp._regions(np.zeros(mask.shape, np.int32), joined, eight=True)
+    group = np.unique(jl[lab == main])
+    attached = np.zeros(n, bool)
+    attached[np.unique(lab[mask & np.isin(jl, group)])] = True
+    drop = ~attached & (sizes < ARM_PIECE_SHARE * sizes[main])
+    if not drop.any():
+        return mask, 0, 0
+    out = mask.copy()
+    out[mask] = ~drop[lab[mask]]
+    return out, int(drop.sum()), int(sizes[drop].sum())
 
 
 def _coloured(a: np.ndarray, picture: np.ndarray, ming: np.ndarray, limit: np.ndarray | None = None) -> np.ndarray:
@@ -262,26 +380,53 @@ def _cands(folder: str | Path, project: Any, slot_id: str) -> dict[str, mp.MingR
     return {k: v for k, v in out.items() if v is not None}
 
 
+# R2 の「つながっている」に使うパーツ: PSD で腕より上にある顔・髪（髪の房が腕を横切って腕を 2 つに分けても本体のまま）
+BRIDGE_PARTS: tuple[str, ...] = (*mp.ABOVE_ARMS, *mp.HAIR_PARTS)
+
+
+def _over_arm(own: np.ndarray) -> np.ndarray:
+    return np.isin(own, [mp.PART_INDEX[p] for p in BRIDGE_PARTS if p in mp.PART_INDEX])
+
+
+def _rim(core: np.ndarray, alpha: np.ndarray, width: int) -> np.ndarray:
+    """R1: pixels with Ming's arm (``alpha`` > 0) within ``ARM_RIM_PX`` (scaled) of ``core``."""
+    return (alpha > 0) & ~core & _grow_square(core, max(1, mp.scaled_px(ARM_RIM_PX, width)))
+
+
 def arm_range(folder: str | Path, project: Any, run: mp.MingRun, base: np.ndarray, slot_id: str,
-              others: np.ndarray) -> ArmPlan:
+              others: np.ndarray, wrong: np.ndarray | None = None) -> ArmPlan:
     """The cut range of one arm on the "ming" way and its 「基準絵のまま」 layer. ``others``: the
-    ranges of every other slot (bool), never cut here."""
+    ranges of every other slot (bool), never cut here. ``wrong``: ``not_arm`` (made here when not
+    given).
+
+    依頼 12: the range is the arm-owned pixels without ``not_arm`` (R5, R6), Ming's faint arm right
+    next to them (R1, ``ARM_RIM_PX``) and the clothes that moved with the arm (R3), without the
+    pieces away from the arm's 本体 (R2). Ornament, face and hair owners are never taken (R4)."""
     side_name = mp.ARM_SLOTS[slot_id]
+    w = base.shape[1]
     seen = base[:, :, 3] > 0
     a0 = _side_alpha(run, side_name)
     own = mp.owners(run, base[:, :, 3])
-    sleeve = sleeve_gone(run, _cands(folder, project, slot_id), side_name)
+    sleeve = sleeve_gone(run, _cands(folder, project, slot_id), side_name, folder, slot_id, base)
     side = mp.arm_sides(run)[side_name]
     may = np.isin(own, [mp.PART_INDEX[p] for p in CUT_OWNERS if p in run.order])
     arm_own = (own == mp.PART_INDEX["arms"]) & side
-    rng = seen & may & ((a0 > 0) | sleeve | arm_own) & ~others
+    if wrong is None:
+        wrong = not_arm(folder, project, run, base)
+    # 腕の芯: 持ち主が腕か、Ming の腕が濃い（GONE_ALPHA 以上）画素。Ming の並びで腕より上のパーツ（int8 の上着など）が
+    # 同じ所にあると持ち主はそちらになるので、濃さも見る。持ち主が顔・髪・飾りの画素は may で外れる（R4）
+    core = (arm_own | ((a0 >= GONE_ALPHA) & side)) & may & ~wrong
+    rng0 = seen & may & (core | _rim(core, a0, w) | sleeve) & ~others & ~(wrong & ~sleeve)
+    rng, n_drop, px_drop = drop_pieces(rng0, seen & _over_arm(own))
+    left = arm_own & (wrong | (rng0 & ~rng)) & ~rng  # R2/R5/R6: arm-owned pixels that stay in the body
+    sleeve = sleeve & rng
     # 基準絵のまま: the base's Ming arm (inside: the base colour), plus the base where the range
     # has no Ming arm (the sleeve that moves with it, arm pixels Ming shows faintly)
     a = np.where(rng, a0, 0).astype(np.uint8)
     default = _coloured(a, base, run.layers["arms"], limit=base[:, :, 3])
     rest = rng & (a0 == 0)
     default[rest] = base[rest]
-    return ArmPlan(slot_id, rng, {"default": default}, sleeve)
+    return ArmPlan(slot_id, rng, {"default": default}, sleeve, left, {"default": [n_drop, px_drop]})
 
 
 def pose_layers(folder: str | Path, project: Any, plan: ArmPlan, keep_out: np.ndarray) -> None:
@@ -289,30 +434,86 @@ def pose_layers(folder: str | Path, project: Any, plan: ArmPlan, keep_out: np.nd
     arm's side, inside the candidate's colour, the rim Ming's, and only inside the redraw mask
     (``mask.png``: outside it the candidate is the base, so no new arm can be there; it also keeps a
     lock of hair Ming put in the arm layer away from the other arm). ``keep_out``: pixels a pose
-    layer must never cover (the 目・眉・口 ranges and the other arm's range, as ``parts.above_arm``)."""
+    layer must never cover (the 目・眉・口 ranges and the other arm's range, as ``parts.above_arm``).
+
+    依頼 12: the arm is where the candidate's split owns the arm or shows it ``GONE_ALPHA`` or more
+    (a hand in front of the hair ornament: Ming puts the ornament above the arm), without
+    ``mp.colour_not_arm`` of the candidate; its faint arm only next to that (R1); pieces away from
+    the arm dropped (R2)."""
     side_name = mp.ARM_SLOTS[plan.slot_id]
+    arms = mp.PART_INDEX["arms"]
     for vid, c in _cands(folder, project, plan.slot_id).items():
-        full = compose.to_rgba(Image.open(variant_dir(folder, plan.slot_id, vid) / "full.png"))
+        vdir = variant_dir(folder, plan.slot_id, vid)
+        full = compose.to_rgba(Image.open(vdir / "full.png"))
+        w = full.shape[1]
         ac = _side_alpha(c, side_name)
         ac[keep_out] = 0
-        ac[compose.to_mask(Image.open(variant_dir(folder, plan.slot_id, vid) / "mask.png")) == 0] = 0
+        ac[compose.to_mask(Image.open(vdir / "mask.png")) == 0] = 0
+        own = mp.owners(c, full[:, :, 3])
+        core = (ac > 0) & ((own == arms) | (ac >= GONE_ALPHA)) & ~mp.colour_not_arm(c, full)
+        on = core | _rim(core, ac, w)
+        on, n_drop, px_drop = drop_pieces(on, (full[:, :, 3] > 0) & _over_arm(own))
+        ac[~on] = 0
         plan.layers[vid] = _coloured(ac, full, c.layers["arms"])
+        plan.dropped[vid] = [n_drop, px_drop]
+
+
+_PLAN_CACHE: dict[tuple[Any, ...], dict[str, ArmPlan]] = {}
+
+
+def _plan_key(folder: str | Path, project: Any, run: mp.MingRun, base: np.ndarray,
+              ranges: Mapping[str, np.ndarray]) -> tuple[Any, ...]:
+    files = []
+    for sid in mp.ARM_SLOTS:
+        try:
+            vids = made_variants(project, sid)
+        except KeyError:
+            continue
+        for vid in vids:
+            vdir = variant_dir(folder, sid, vid)
+            for name in (RUN_FILE, "full.png", "mask.png"):
+                p = vdir / name
+                files.append((sid, vid, name, p.stat().st_mtime_ns if p.is_file() else None))
+    h = hashlib.sha1(np.ascontiguousarray(base))
+    for k in sorted(ranges):
+        h.update(k.encode())
+        h.update(np.packbits(ranges[k]).tobytes())
+    for k in sorted(run.fixes):  # 手直し change the owners
+        h.update(k.encode())
+        h.update(np.packbits(run.fixes[k]).tobytes())
+    return (str(Path(folder).resolve()), run.run_id, getattr(project.ming, "arm_source", "ming"),
+            getattr(project.ming, "swap_eyes_brows", None), h.hexdigest(), tuple(files))
 
 
 def plans(folder: str | Path, project: Any, run: mp.MingRun | None, base: np.ndarray,
           ranges: Mapping[str, np.ndarray]) -> dict[str, ArmPlan]:
+    """``ArmPlan`` of every arm slot on the "ming" way (``uses_ming``). ``ranges``: ``parts.slot_ranges``.
+    Kept for the same inputs (one export asks many times; do not change the plans you get)."""
+    if run is None:
+        return {}
+    key = _plan_key(folder, project, run, base, ranges)
+    if key not in _PLAN_CACHE:
+        if len(_PLAN_CACHE) >= 2:  # shortcut: one open project at a time; enough for an export
+            _PLAN_CACHE.clear()
+        _PLAN_CACHE[key] = _plans(folder, project, run, base, ranges)
+    return dict(_PLAN_CACHE[key])
+
+
+def _plans(folder: str | Path, project: Any, run: mp.MingRun | None, base: np.ndarray,
+           ranges: Mapping[str, np.ndarray]) -> dict[str, ArmPlan]:
     """``ArmPlan`` of every arm slot on the "ming" way (``uses_ming``). ``ranges``: ``parts.slot_ranges``."""
     out: dict[str, ArmPlan] = {}
     if run is None:
         return out
     ids = [sid for sid in mp.ARM_SLOTS if sid in ranges and uses_ming(folder, project, run, sid)]
     shape = base.shape[:2]
+    wrong = not_arm(folder, project, run, base) if ids else None
     for sid in ids:  # the two arm sides never meet, so the ranges do not depend on each other
         others = np.zeros(shape, bool)
         for t, r in ranges.items():
             if t != sid and t not in ids:
                 others |= r
-        out[sid] = arm_range(folder, project, run, base, sid, others)
+        out[sid] = arm_range(folder, project, run, base, sid, others, wrong)
     final = {t: (out[t].range if t in out else r) for t, r in ranges.items()}
     for sid in ids:
         keep = np.zeros(shape, bool)

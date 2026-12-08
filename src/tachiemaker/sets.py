@@ -623,6 +623,7 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
     for sid in mp.ARM_SLOTS:
         if sid in ranges:
             not_arm |= ranges[sid]
+    not_arm |= arm_left(folder, project, run)  # 依頼 12: what Ming gives the arm but is not the arm stays in the body
     split = mp.part_layers(run, hollow, not_arm)
     fill = arm_fill(folder, project, run)
     if fill:  # 腕の下: the base's Ming clothes fill the cut-out arm ranges ("ming" way) in their part's layer
@@ -656,6 +657,31 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
         stack.extend(StackItem("slot", sid) for sid in reversed(placed.get(part_id, [])))
     stack.extend(StackItem("slot", sid) for sid in reversed(placed.get("", [])))
     return stack
+
+
+def arm_left(folder: Path, project, run) -> np.ndarray:
+    """依頼 12: base pixels Ming gives to an arm that are not the arm (bool): an arm made the "ming"
+    way, its ``ArmPlan.left``; any other arm (no pose: its own part layer; the "diff" way),
+    ``mingarms.not_arm`` on its side. They go to the part under the arms (``mp.part_layers``)."""
+    from . import mingarms
+    from . import mingparts as mp
+    from . import parts as pt
+
+    base = pt.load_base(folder)
+    out = np.zeros(base.shape[:2], bool)
+    if run is None or "arms" not in run.order:
+        return out
+    plans = pt.arm_plans(folder, project, pt.slot_ranges(folder, project), base)
+    rest = [sid for sid in mp.ARM_SLOTS if sid not in plans]
+    for p in plans.values():
+        if p.left is not None:
+            out |= p.left
+    if rest:
+        wrong = mingarms.not_arm(folder, project, run, base)
+        sides = mp.arm_sides(run)
+        for sid in rest:
+            out |= wrong & sides[mp.ARM_SLOTS[sid]]
+    return out & (mp.owners(run, base[:, :, 3]) == mp.PART_INDEX["arms"])
 
 
 def arm_fill(folder: Path, project, run) -> dict[str, np.ndarray]:

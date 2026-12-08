@@ -580,7 +580,7 @@ def painted_additions(folder: str | Path, project: Project, slot_id: str) -> lis
 def ming_weights(folder: str | Path, project: Project, run: mingparts.MingRun, base: np.ndarray,
                  used: list[str]) -> dict[str, np.ndarray]:
     ids = [s for s in used if ming_makes(folder, project, run, s)]
-    return mingparts.ming_ranges(run, base[:, :, 3], grows(project, base.shape[1]), project.feather_px, ids)
+    return mingparts.ming_ranges(run, base[:, :, 3], grows(project, base.shape[1]), project.feather_px, ids, base)
 
 
 def slot_ranges(folder: str | Path, project: Project, redrawing: str | None = None,
