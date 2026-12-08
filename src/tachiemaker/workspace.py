@@ -13,6 +13,7 @@ Tabs:  基準絵 -> import_base / cut_background / base_preview / set_backend / 
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from . import combos, compose, mingparts, parts, sets
+from . import combos, compose, mingarms, mingparts, parts, sets
 from .backends import BackendError, EditBackend, MockBackend, make_backend
 from .backends.base import check_lora
 from .project import (
@@ -353,17 +354,6 @@ class Workspace:
         changes and the message says why (everything works the old way).
         Adds the slots 目・眉・口 when missing.
         """
-        from .backends.comfyui import ComfyUIBackend, bundled_path
-        from .backends.ming import MingLayerClient
-
-        # Ming only runs on ComfyUI. With the mock redraw engine selected, Ming still
-        # goes to the ComfyUI URL in the settings (the redraw engine is not changed).
-        comfy = self.backend if isinstance(self.backend, ComfyUIBackend) else None
-        if comfy is None:
-            try:
-                comfy = ComfyUIBackend(self.project.backend.url, timeout_s=self.project.backend.timeout_s)
-            except BackendError as exc:
-                raise BackendError(f"パーツに分けられません: {exc}") from exc
         base = parts.load_base(self.folder)
         if base[:, :, 3].min() == 255:
             raise parts.PartsError("パーツに分けられません: 先に「背景を透過する」を押して、透過した基準絵を作ってください")
@@ -377,11 +367,7 @@ class Workspace:
             raise BackendError(f"パーツに分けられません: {preset.layer_count} レイヤーの指示文がまだ入っていません"
                                "（パーツ分けの設定の「Ming への指示文」に入れてください）")
         try:
-            client = MingLayerClient(comfy, bundled_path(preset.workflow))
-            comfy.ping()
-            if lora and lora not in comfy.list_loras():
-                raise BackendError(f"{lora} が見つかりません（ComfyUI の models/loras にありません）")
-            client.preflight(lora, strength)
+            comfy, client = self._ming_client(preset, lora, strength)
         except BackendError as exc:
             raise BackendError(f"パーツに分けられません: {exc}") from exc
         sent_sha = parts.base_rgba_sha(self.folder)
@@ -400,6 +386,75 @@ class Workspace:
         if self.face_pass_on():
             face, note = self._face_pass(client, layers, base, seed, lora, strength)
         return self.store_split(layers, meta, sent_sha, face, note)
+
+    def _ming_client(self, preset: mingparts.Preset, lora: str | None, strength: float) -> tuple[Any, Any]:
+        """``(comfy, MingLayerClient)`` for this preset, checked (server, LoRA, nodes, models).
+        Ming only runs on ComfyUI; with the mock redraw engine selected, Ming still goes to the
+        ComfyUI URL in the settings (the redraw engine is not changed). Raises BackendError."""
+        from .backends.comfyui import ComfyUIBackend, bundled_path
+        from .backends.ming import MingLayerClient
+
+        comfy = self.backend if isinstance(self.backend, ComfyUIBackend) else None
+        if comfy is None:
+            comfy = ComfyUIBackend(self.project.backend.url, timeout_s=self.project.backend.timeout_s)
+        client = MingLayerClient(comfy, bundled_path(preset.workflow))
+        comfy.ping()
+        if lora and lora not in comfy.list_loras():
+            raise BackendError(f"{lora} が見つかりません（ComfyUI の models/loras にありません）")
+        client.preflight(lora, strength)
+        return comfy, client
+
+    def arm_ming_note(self, slot_id: str) -> str:
+        """「この腕はまだ Ming で分けていません（約 8 分半）」 with the variants that need it, or ""."""
+        run = self.ming()
+        if (run is None or slot_id not in mingparts.ARM_SLOTS or "arms" not in run.order
+                or self.project.ming.arm_source != "ming"):
+            return ""
+        todo = mingarms.missing(self.folder, self.project, slot_id)
+        if not todo:
+            return ""
+        names = "・".join(self.project.slot(slot_id).variant(v).label for v in todo)
+        return f"{mingarms.NOT_YET_NOTE}: {names}（今は差から推定するやり方で作ります）"
+
+    def split_arm_poses(self, slot_id: str) -> str:
+        """「この腕のポーズを Ming で分ける」: every made variant of the arm without a current Ming
+        split is split the way the base was (its run's preset, LoRA, instruction and seed), from
+        the picture before the white was cleared (``mingarms.ming_input``). Each result goes into
+        the variant's own folder. Uses the GPU (``mingarms.GPU_NOTE``)."""
+        run = self.ming()
+        if run is None:
+            raise parts.PartsError("先に「パーツに分ける」をしてください")
+        if slot_id not in mingparts.ARM_SLOTS:
+            raise parts.PartsError("腕の部位を選んでください")
+        todo = mingarms.missing(self.folder, self.project, slot_id)
+        if not todo:
+            return "この腕のポーズは、もう全部 Ming で分けてあります"
+        preset = mingparts.preset_of(run.preset)
+        lora = run.meta.get("lora") or None
+        strength = float(run.meta.get("lora_strength") or 0.0)
+        prompt, seed = run.meta.get("prompt") or mingparts.default_prompt(None, preset.id), int(run.meta.get("seed", 42))
+        comfy, client = self._ming_client(preset, lora, strength)
+        q = comfy._json("GET", "/queue")
+        if isinstance(q, dict) and (q.get("queue_running") or q.get("queue_pending")):
+            raise BackendError("ComfyUI がほかの仕事をしています。終わってからもう一度押してください")
+        base = parts.load_base(self.folder)
+        done = []
+        for vid in todo:
+            vdir = mingarms.variant_dir(self.folder, slot_id, vid)
+            sent = mingarms.ming_input(base, vdir)
+            layers, seconds = client.decompose(compose.to_image(sent), prompt, seed,
+                                               tag=mingarms.sha256_file(vdir / "full.png")[:12],
+                                               layers=preset.layer_count, lora=lora, lora_strength=strength,
+                                               flatten=preset.flatten)
+            mingarms.save_variant_run(self.folder, slot_id, vid, layers, {
+                "seconds": round(seconds, 1), "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                "seed": seed, "preset": preset.id, "lora": lora, "lora_strength": strength if lora else 0.0,
+                "workflow": client.path.name, "workflow_sha256": client.workflow_sha256, "base_run": run.run_id,
+                "input": "candidate.png pasted on the base before the white backdrop was cleared",
+                "ming_size": list(client.work_size(base.shape[1], base.shape[0])),
+            }, sent)
+            done.append(f"{self.project.slot(slot_id).variant(vid).label} {seconds:.0f} 秒")
+        return "Ming で分けました: " + "、".join(done)
 
     def face_pass_on(self) -> bool:
         """顔パスをするか: the project's ``ming.face_pass``, or the preset's default when unset."""
@@ -628,14 +683,21 @@ class Workspace:
         base = parts.load_base(self.folder)
         ranges = parts.slot_ranges(self.folder, self.project)
         compose.require_no_overlap(ranges)
-        cut = parts.layer_ranges(self.folder, self.project, ranges, base)
+        plans = parts.arm_plans(self.folder, self.project, ranges, base)
+        cut = parts.layer_ranges(self.folder, self.project, ranges, base, plans=plans)
         hollow = compose.hollow_base(base, cut)
+        if plans:  # 腕の下の描き足し, and Ming's arms laid over it as in the PSD (not cut in)
+            where = mingarms.fill_where(plans, base.shape[:2])
+            fill = mingarms.fill_layer(mingarms.fill(self.ming(), base, where), base.shape[:2])
+            on = fill[:, :, 3] > 0
+            hollow[on] = fill[on]
         for s in self.project.slots:
             s.variant(selection.get(s.id, "default"))  # raises KeyError for an unknown variant
         every, _ = parts.variant_layers(self.folder, self.project, ranges, base, only=selection, cut=cut)
         layers = {s.id: every[s.id][selection.get(s.id, "default")] for s in self.project.slots}
         on_top = [s.id for s in self.project.slots if parts.is_on_top(s.id)]
-        out = compose.compose_combination(hollow, cut, layers, on_top)
+        laid = {sid: (np.zeros(r.shape, bool) if sid in plans else r) for sid, r in cut.items()}
+        out = compose.compose_combination(hollow, laid, layers, on_top)
         return on_background(compose.to_image(out), background)
 
     def run_check(self) -> combos.ProjectCheck:

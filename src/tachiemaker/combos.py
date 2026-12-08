@@ -583,6 +583,15 @@ def check_project(folder, project) -> ProjectCheck:
             fill = under[:, :, 3] > 0
             under_ok = not (fill & (hollow[:, :, 3] > 0)).any()
             want[fill] = under[fill]
+        # 腕の下の描き足し (arms made the "ming" way) also only fills cut-out pixels
+        arm_fill = st.arm_fill(folder, project, ming)
+        if arm_fill:
+            from . import mingarms
+
+            af = mingarms.fill_layer(arm_fill, (h, w))
+            on = af[:, :, 3] > 0
+            under_ok = under_ok and not (on & (want[:, :, 3] > 0)).any()
+            want[on] = af[on]
         seen = want[:, :, 3] > 0  # fully transparent pixels carry no colour
         for layout, name in (("simple", "シンプル"), ("detailed", "細かく")):
             stack = st.ming_stack(folder, project, hollow, layout) or []

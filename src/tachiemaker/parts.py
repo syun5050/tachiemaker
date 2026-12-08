@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from . import compose, mingparts
+from . import compose, mingarms, mingparts
 from .backends.base import (
     BackendError, EditBackend, EditRequest, check_edit_request, check_lora,
 )
@@ -1174,11 +1174,14 @@ def kept_under(folder: str | Path, project: Project, ranges: dict[str, np.ndarra
     them too (opaque: laid over each other byte for byte; with 「体」 off the old arm has no hole).
     Without a Ming split, or without a made variant: nothing."""
     out: dict[str, np.ndarray] = {}
-    if mingparts.load_current(folder, project.ming.swap_eyes_brows) is None:
+    run = mingparts.load_current(folder, project.ming.swap_eyes_brows)
+    if run is None:
         return out
     for s in project.slots:
         if not is_on_top(s.id) or not ranges[s.id].any():
             continue
+        if mingarms.uses_ming(folder, project, run, s.id):
+            continue  # the "ming" way cuts its own range (mingarms.arm_range)
         keep = None
         for v in s.variants:
             if v.id == "default":
@@ -1196,12 +1199,26 @@ def kept_under(folder: str | Path, project: Project, ranges: dict[str, np.ndarra
     return out
 
 
+def arm_plans(folder: str | Path, project: Project, ranges: dict[str, np.ndarray],
+              base: np.ndarray) -> dict[str, mingarms.ArmPlan]:
+    """The arms made the "ming" way (``mingarms.plans``): their cut range and layers."""
+    run = mingparts.load_current(folder, project.ming.swap_eyes_brows)
+    return mingarms.plans(folder, project, run, base, ranges)
+
+
 def layer_ranges(folder: str | Path, project: Project, ranges: dict[str, np.ndarray], base: np.ndarray,
-                 fulls: dict[tuple[str, str], np.ndarray] | None = None) -> dict[str, np.ndarray]:
+                 fulls: dict[tuple[str, str], np.ndarray] | None = None,
+                 plans: dict[str, mingarms.ArmPlan] | None = None) -> dict[str, np.ndarray]:
     """The ranges cut out of the base: ``ranges`` without ``kept_under`` (the hollowed base and the
-    pose layers use these; 「基準絵のまま」 keeps the whole range)."""
+    pose layers use these; 「基準絵のまま」 keeps the whole range). An arm made the "ming" way:
+    its own range (``mingarms.arm_range``)."""
     keep = kept_under(folder, project, ranges, base, fulls)
-    return {sid: (r & ~keep[sid]) if sid in keep else r for sid, r in ranges.items()}
+    if plans is None:
+        plans = arm_plans(folder, project, ranges, base)
+    out = {sid: (r & ~keep[sid]) if sid in keep else r for sid, r in ranges.items()}
+    for sid, plan in plans.items():
+        out[sid] = plan.range
+    return out
 
 
 def arm_drawn(new_px: int, range_s: np.ndarray) -> bool:
@@ -1224,15 +1241,25 @@ def variant_layers(folder: str | Path, project: Project, ranges: dict[str, np.nd
     pixels the hollowed base keeps under an arm (``kept_under``) are in no pose layer."""
     layers: dict[str, dict[str, np.ndarray]] = {}
     extents: dict[tuple[str, str], np.ndarray] = {}
+    plans = arm_plans(folder, project, ranges, base)
     if cut is None:
-        cut = layer_ranges(folder, project, ranges, base, fulls)
+        cut = layer_ranges(folder, project, ranges, base, fulls, plans)
     body = None
     if any(is_on_top(s.id) for s in project.slots):
         body = arm_body(mingparts.load_current(folder, project.ming.swap_eyes_brows), base)
     for s in project.slots:
         r = cut[s.id]
-        under = ranges[s.id] & ~r  # kept_under: stays in the base under the arm
         layers[s.id] = {}
+        if s.id in plans:  # the "ming" way: Ming's arm layers as they are (mingarms)
+            for v in s.variants:
+                if only is not None and v.id != only.get(s.id, "default"):
+                    continue
+                img = plans[s.id].layers[v.id]
+                layers[s.id][v.id] = img
+                ext = img[:, :, 3] > 0
+                extents[(s.id, v.id)] = (ext | r) if v.id == "default" else ext
+            continue
+        under = ranges[s.id] & ~r  # kept_under: stays in the base under the arm
         for v in s.variants:
             if only is not None and v.id != only.get(s.id, "default"):
                 continue
@@ -1281,9 +1308,12 @@ def cut_variants(folder: str | Path, project: Project, ranges: dict[str, np.ndar
     An arm is laid over the clothes: only what its redraw changed and its layer leaves out counts."""
     out = []
     base = load_base(folder)
-    body = arm_body(mingparts.load_current(folder, project.ming.swap_eyes_brows), base)
+    run = mingparts.load_current(folder, project.ming.swap_eyes_brows)
+    body = arm_body(run, base)
     for sid, v, mask, full in _variant_files(folder, project):
         n = int(mask.sum())
+        if mingarms.uses_ming(folder, project, run, sid):
+            continue  # the "ming" way: the layer is Ming's arm, nothing is cut from a redraw
         if is_on_top(sid):
             ext = layer_extent(base, full, mask, ranges[sid], above_arm(ranges, sid), body)
             # over the body the layer under the arms shows the base (the clothes merely repainted
@@ -1339,6 +1369,7 @@ def rebuild_layers(folder: str | Path, project: Project) -> dict[str, np.ndarray
     cut = layer_ranges(folder, project, ranges, base)
     layers, extents = variant_layers(folder, project, ranges, base, cut=cut)
     over = extent_overlaps(project, extents)
+    # shortcut: arm_plans runs twice here (layer_ranges and variant_layers); a few seconds per export
     if over:
         raise compose.OverlapError(over)
     for s in project.slots:

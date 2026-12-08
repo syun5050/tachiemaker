@@ -26,7 +26,7 @@ from .compose import OverlapError
 from .parts import PartsError
 from .project import PROJECT_FILE
 from .sets import ExportError
-from . import mingparts, parts
+from . import mingarms, mingparts, parts
 from .mingparts import default_prompt as default_ming_prompt
 from .workspace import BACKGROUNDS, NeedsConfirm, Workspace, mask_from_editor, on_background
 
@@ -398,6 +398,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
                         count = gr.Number(value=3, precision=0, minimum=1, maximum=16, label="候補の枚数")
                         seed = gr.Number(value=0, precision=0, minimum=0, label="シード（乱数）")
                     btn_run = gr.Button("✨ 描き直す", variant="primary", size="lg")
+                    arm_ming_md = gr.Markdown("", visible=False)
+                    btn_arm_ming = gr.Button("🧩 この腕のポーズを Ming で分ける（GPU）", visible=False)
                     with gr.Accordion("＋ 部位（スロット）を追加", open=False):
                         new_slot_id = gr.Textbox(label="部位の ID（小文字英数字とハイフン）", placeholder="例: hat")
                         new_slot_label = gr.Textbox(label="部位の表示名", placeholder="例: 帽子")
@@ -499,6 +501,24 @@ def build_app(ws: Workspace) -> gr.Blocks:
                 except _EXPECTED as e:
                     return gr.update(), _msg(e)
 
+            def do_arm_ming_select(slot_id):
+                """腕: 「この腕はまだ Ming で分けていません（約 8 分半）」 and the button, while a pose needs it."""
+                note = ws.arm_ming_note(slot_id) if slot_id and ws.has_base() else ""
+                return gr.update(value=note, visible=bool(note)), gr.update(visible=bool(note))
+
+            def do_arm_ming_warn():
+                gr.Info(f"{mingarms.GPU_NOTE}。終わるまで待ってください")
+
+            def do_arm_ming(slot_id):
+                try:
+                    msg = ws.split_arm_poses(slot_id)
+                    gr.Info(msg)
+                    return msg
+                except _EXPECTED as e:
+                    msg = _msg(e) + "（何も変えていません。差から推定するやり方のままです）"
+                    gr.Warning(msg)
+                    return msg
+
             def do_slot_marks(slot_id):
                 ids = [s.id for s in ws.project.slots]
                 return gr.update(choices=slot_choices(), value=slot_id if slot_id in ids else ids[0])
@@ -561,6 +581,10 @@ def build_app(ws: Workspace) -> gr.Blocks:
             arm_pose.input(do_arm_pose, [slot_dd, arm_pose], prompt)
             pose_cb.input(do_pose, [slot_dd, pose_cb], [range_img, status])
             adopted.then(do_slot_marks, slot_dd, slot_dd)
+            slot_dd.change(do_arm_ming_select, slot_dd, [arm_ming_md, btn_arm_ming])
+            adopted.then(do_arm_ming_select, slot_dd, [arm_ming_md, btn_arm_ming])
+            btn_arm_ming.click(do_arm_ming_warn, None, None).then(do_arm_ming, slot_dd, status).then(
+                do_arm_ming_select, slot_dd, [arm_ming_md, btn_arm_ming])
             slot_added.then(do_slot_select, slot_dd, select_outputs)
             split_done.then(do_slot_marks, slot_dd, slot_dd).then(do_slot_select, slot_dd, select_outputs)
 

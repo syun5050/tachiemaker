@@ -86,6 +86,10 @@ class MingConfig(_Strict):
     # パーツのまとめ方 in the PSD: "simple" = the fixed clothes and legs under the arms become
     # one 「体」 (後ろ髪 stays a layer of its own, at the bottom); "detailed" = one layer per part (parts under 1% of the character are merged).
     part_layout: Literal["simple", "detailed"] = "simple"
+    # 腕のポーズの作り方: "ming" = 描き直した絵をもう一度 Ming で分け、その腕レイヤーをそのまま使う
+    # （mingarms。候補に Ming の結果がまだ無い腕は "diff" になる）; "diff" = 元の絵と描き直した絵の差から
+    # 新しい腕を推定する今までのやり方
+    arm_source: Literal["ming", "diff"] = "ming"
 
 
 class Variant(_Strict):

@@ -565,12 +565,18 @@ def build_export_spec(folder: str | Path, project) -> "ExportSpec":
         return np.where((img[:, :, 3] > 0)[:, :, None], clean, np.uint8(0)).astype(np.uint8)
 
     hollow = cp.to_image(from_base(cp.hollow_base(base, ranges)))
+    from . import mingarms
+    from . import mingparts as mp
+
+    run = mp.load_current(folder, project.ming.swap_eyes_brows)
     slots = []
     for s in project.slots:
         variants = []
+        # 「基準絵のまま」 of an arm made the "ming" way has Ming's rim: it is not cut from the base
+        ming_arm = mingarms.uses_ming(folder, project, run, s.id)
         for v in s.variants:
             layer = cp.to_rgba(Image.open(pt.variant_dir(folder, s.id, v.id) / "layer.png"))
-            layer = from_base(layer) if v.id == "default" else halo.dehalo(layer, clear, bg)
+            layer = from_base(layer) if v.id == "default" and not ming_arm else halo.dehalo(layer, clear, bg)
             variants.append(VariantSpec(v.id, v.label, cp.to_image(layer)))
         slots.append(SlotSpec(s.id, s.label, variants, "default"))
     stack = ming_stack(folder, project, np.asarray(hollow))
@@ -617,7 +623,12 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
     for sid in mp.ARM_SLOTS:
         if sid in ranges:
             not_arm |= ranges[sid]
-    pieces = mp.layout_layers(mp.part_layers(run, hollow, not_arm), layout or project.ming.part_layout, keep)
+    split = mp.part_layers(run, hollow, not_arm)
+    fill = arm_fill(folder, project, run)
+    if fill:  # 腕の下: the base's Ming clothes fill the cut-out arm ranges ("ming" way) in their part's layer
+        split = [(pid, label, np.where((fill[pid][:, :, 3] > 0)[:, :, None], fill[pid], img).astype(np.uint8))
+                 if pid in fill else (pid, label, img) for pid, label, img in split]
+    pieces = mp.layout_layers(split, layout or project.ming.part_layout, keep)
     present = {pid for pid, _, _ in pieces}
     placed: dict[str, list[str]] = {}
     for s in exported:
@@ -645,6 +656,21 @@ def ming_stack(folder: Path, project, hollow: np.ndarray, layout: str | None = N
         stack.extend(StackItem("slot", sid) for sid in reversed(placed.get(part_id, [])))
     stack.extend(StackItem("slot", sid) for sid in reversed(placed.get("", [])))
     return stack
+
+
+def arm_fill(folder: Path, project, run) -> dict[str, np.ndarray]:
+    """腕の下の描き足し (``mingarms.fill``) of the arms made the "ming" way, per part: what the PSD
+    shows under them when they are switched off or moved. Empty without such an arm."""
+    from . import mingarms
+    from . import parts as pt
+
+    if run is None:
+        return {}
+    base = pt.load_base(folder)
+    plans = pt.arm_plans(folder, project, pt.slot_ranges(folder, project), base)
+    if not plans:
+        return {}
+    return mingarms.fill(run, base, mingarms.fill_where(plans, base.shape[:2]))
 
 
 def face_underlay(folder: Path, project, run, hollow: np.ndarray) -> np.ndarray | None:
