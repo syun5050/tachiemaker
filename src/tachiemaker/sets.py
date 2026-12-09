@@ -19,7 +19,7 @@ import os
 import shutil
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -61,6 +61,7 @@ class ExportResult:
     set_dir: Path
     record: dict[str, Any]
     reused: bool
+    warnings: list[str] = field(default_factory=list)  # 依頼 13 K3: notes that do not stop the export
 
 
 def _run_paths(project: Path, run_id: str) -> tuple[Path, Path, Path]:
@@ -676,6 +677,8 @@ def arm_left(folder: Path, project, run) -> np.ndarray:
     for p in plans.values():
         if p.left is not None:
             out |= p.left
+        if p.kept is not None:  # 依頼 13 K1: sleeve pieces left in their place stay in the body
+            out |= p.kept
     if rest:
         wrong = mingarms.not_arm(folder, project, run, base)
         sides = mp.arm_sides(run)
@@ -790,6 +793,7 @@ def export_project(folder: str | Path, project, out_dir: str | Path | None = Non
     if not report.ok:
         raise ExportError("全組チェックに失敗しました: " + "; ".join(
             f"{i.name}: {i.detail}" for i in report.failed()))
+    warnings = [i.detail for i in report.items if i.name == cb.LOST_CHECK and i.detail.startswith("注意")]
     with ProjectLock(folder):
         try:
             spec = build_export_spec(folder, project)
@@ -812,7 +816,7 @@ def export_project(folder: str | Path, project, out_dir: str | Path | None = Non
         final_dir = exports / set_id
         if final_dir.is_dir() and (final_dir / "manifest.json").is_file():
             record = json.loads((final_dir / "manifest.json").read_text(encoding="utf-8"))
-            return ExportResult(set_id, final_dir, record, True)
+            return ExportResult(set_id, final_dir, record, True, warnings)
         exports.mkdir(parents=True, exist_ok=True)
         temp_dir = Path(tempfile.mkdtemp(prefix=f".{set_id}.", dir=exports))
         try:
@@ -824,7 +828,7 @@ def export_project(folder: str | Path, project, out_dir: str | Path | None = Non
             record = build_manifest(folder, project, spec, set_id, sha256_file(psd_path), readback)
             atomic_write_json(temp_dir / "manifest.json", record)
             os.replace(temp_dir, final_dir)
-            return ExportResult(set_id, final_dir, record, False)
+            return ExportResult(set_id, final_dir, record, False, warnings)
         except Exception:
             failed = exports / f".failed-{set_id}"
             n = 0

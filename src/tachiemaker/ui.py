@@ -687,6 +687,8 @@ def build_app(ws: Workspace) -> gr.Blocks:
                     diff = max(r.record["max_rgb_diff"].values())
                     msg = (f"書き出しました: {r.record['combo_count']} 組、読み戻しの最大差 {diff}/255"
                            + ("（同じ内容の既存セットを再利用）" if r.reused else ""))
+                    # 依頼 13 K3: 描き直した絵が PSD に出ない画素の警告も、書き出しのメッセージに出す
+                    msg += "".join(f"。{w}" for w in r.warnings)
                     return str(r.set_dir), files, rows, msg
                 except _EXPECTED as e:
                     report = ws.run_check() if ws.has_base() else None

@@ -31,6 +31,7 @@ MANIFEST = "combos.json"
 REVIEWS = "review.json"
 DIR = "combos"
 BG = {"white": (255, 255, 255), "black": (0, 0, 0)}
+LOST_CHECK = "描き直した絵が PSD に出ない画素"  # 依頼 13 K3（警告だけ。書き出しは止めない）
 Status = Literal["unreviewed", "accepted", "rejected", "needs_review"]
 
 
@@ -532,6 +533,10 @@ def check_project(folder, project) -> ProjectCheck:
     # Warnings only (they do not stop an export): what the PSD or the redraw may have cut.
     clipped = pt.cut_variants(folder, project, ranges)
     items.append(CheckItem("書き出しで切れる差分", True, "注意: " + "; ".join(clipped) if clipped else "切れる差分なし"))
+    from . import mingarms
+
+    lost = mingarms.lost_notes(pt.arm_plans(folder, project, ranges, base), project, w)
+    items.append(CheckItem(LOST_CHECK, True, "注意: " + "; ".join(lost) if lost else "描き直した絵はどのポーズでも PSD に出ます"))
     edge = pt.edge_variants(folder, project)
     items.append(CheckItem("描き直しが縁で切れていないか", True,
                            "注意: " + "; ".join(edge) if edge else "縁やキャンバスの端で切れた差分なし"))

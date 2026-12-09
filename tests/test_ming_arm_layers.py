@@ -125,16 +125,17 @@ def test_both_arms_off_leave_no_hole_and_the_old_arm_is_gone(tmp_path):
     assert not (body[44:50, 20:28, 3] > 0).any() or (body[44:50, 20:28, :3] == COAT).all()
 
 
-def test_clothes_that_moved_with_the_arm_go_into_the_arm(tmp_path):
+def test_clothes_gone_with_the_arm_but_shown_nowhere_stay_in_the_body(tmp_path):
+    """The flap is in the base's topwear and in no pose's, and no pose shows it elsewhere: 依頼 13 K1
+    keeps it in its place (the moved case: test_ming_arm_jacket)."""
     ws = _ws(tmp_path)
     _split_candidate(tmp_path, ws)
     base, _, plans = _plan(tmp_path, ws)
     plan = plans["right-arm"]
-    assert plan.sleeve[50:70, 14:20].all()  # the flap: in the base's topwear, in no pose's
-    assert plan.range[50:70, 14:20].all()
-    assert (plan.layers["default"][50:70, 14:20] == base[50:70, 14:20]).all()  # in 「基準絵のまま」
+    assert plan.kept[50:70, 14:20].all() and not plan.sleeve.any()
+    assert not plan.range[50:70, 14:20].any()
     body = _body(tmp_path, ws, base, plans)
-    assert not (body[50:70, 12:18, 3] > 0).any()  # and out of the body: the arm off, it is gone too
+    assert (body[50:70, 14:20] == base[50:70, 14:20]).all()  # the body shows it, with any pose and the arm off
 
 
 def test_default_looks_like_the_base(tmp_path):

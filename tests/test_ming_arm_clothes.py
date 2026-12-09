@@ -168,11 +168,13 @@ def test_ornament_pixels_never_go_to_the_arm(tmp_path):
     assert not any((img[70:76, 28:32, 3] > 0).any() for img in plan.layers.values())
 
 
-def test_clothes_that_really_moved_with_the_arm_still_go_with_it(tmp_path):
+def test_clothes_that_really_went_away_with_no_moved_to_stay_in_the_body(tmp_path):
+    """The candidate shows the flap gone but nowhere else: 依頼 13 K1 keeps it in its place (with a
+    moved-to it goes with the arm: test_ming_arm_jacket)."""
     ws = _ws(tmp_path, with_flap=True)
     _candidate(tmp_path, "moved", with_flap=True)
     plan = _plan(tmp_path, ws)
-    assert plan.sleeve[50:92, 14:20].all() and plan.range[50:92, 14:20].all()
+    assert not plan.range[50:92, 14:20].any() and plan.kept[50:92, 14:20].all()
 
 
 @pytest.mark.parametrize("case", ["covered", "outside", "ornament", "same"])

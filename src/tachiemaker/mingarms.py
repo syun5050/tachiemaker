@@ -57,6 +57,13 @@ ARM_LINK_PX = 2
 ARM_PIECE_SHARE = 0.2
 # 腕ではない画素（R5・R6）の間に残った、この距離（幅 1024 の絵で。幅に比例）の 2 倍より細い隙間（飾りの線・点）も腕ではない
 NOT_ARM_CLOSE_PX = 3
+# 依頼 13 K1: 腕と一緒に動いた服（sleeve_gone）の塊を元の場所から抜いてよいのは、その腕の候補ぜんぶで、「動いた先の服」
+# （候補の絵で服が見えるのに、体にもポーズのレイヤーにも無い所。ポーズのレイヤーに入れる）が、その塊の面積のこの割合以上
+# あるときだけ。足りない候補が 1 つでもあれば、その塊は体に残す（消えるより、元の場所に残る方がまし）
+MOVED_SHARE = 0.5
+# 依頼 13 K3: ポーズ 1 つ（もう一方の腕は基準絵のまま）で、描き直した絵（full.png）では見える（濃さ 0.5 以上）のに PSD で
+# 透明になる画素がこの数（幅 1024 の絵で。幅の 2 乗に比例）を超えたら警告する（書き出しは止めない）
+LOST_WARN_PX = 500
 TIME_NOTE = "約 8 分半"  # BF16 版 1 回の時間の目安（手順 0b で 504.8 秒）
 NOT_YET_NOTE = f"この腕はまだ Ming で分けていません（{TIME_NOTE}）"
 GPU_NOTE = f"GPU（VRAM 約 23 GB）を使います。候補 1 つにつき {TIME_NOTE}かかります"
@@ -195,6 +202,9 @@ class ArmPlan:
     sleeve: np.ndarray | None = None  # bool: clothes that moved with the arm (``sleeve_gone``)
     left: np.ndarray | None = None  # bool: arm-owned pixels of this side the arm does not take (stay in the body)
     dropped: dict[str, list[int]] = field(default_factory=dict)  # R2: layer -> [pieces, pixels] left out
+    kept: np.ndarray | None = None  # 依頼 13 K1: bool, sleeve pieces left in the body (a candidate has no moved-to for them)
+    moved: dict[str, np.ndarray] = field(default_factory=dict)  # 依頼 13 K1: variant -> bool, moved-to clothes put in its layer
+    lost: dict[str, int] = field(default_factory=dict)  # 依頼 13 K3: variant -> pixels of full.png the PSD does not show
 
 
 def _side_alpha(run: mp.MingRun, side_name: str) -> np.ndarray:
@@ -458,6 +468,115 @@ def pose_layers(folder: str | Path, project: Any, plan: ArmPlan, keep_out: np.nd
         plan.dropped[vid] = [n_drop, px_drop]
 
 
+def body_seen(run: mp.MingRun, base: np.ndarray, plans: Mapping[str, ArmPlan]) -> np.ndarray:
+    """Where the PSD's body shows something (bool): the base outside the arms' cut ranges, and the
+    body filled under them (``fill``)."""
+    cut = np.zeros(base.shape[:2], bool)
+    for p in plans.values():
+        cut |= p.range
+    seen = (base[:, :, 3] > 0) & ~cut
+    for img in fill(run, base, fill_where(plans, base.shape[:2])).values():
+        seen |= img[:, :, 3] > 0
+    return seen
+
+
+def moved_to(folder: str | Path, plan: ArmPlan, vid: str, c: mp.MingRun, side: np.ndarray,
+             keep_out: np.ndarray, body: np.ndarray, base: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """依頼 13 K1: 「動いた先の服」 of candidate ``vid`` (bool): inside its redraw mask, on this arm's
+    side, where its Ming clothes (``FILL_PARTS``) are ``GONE_ALPHA`` or more and own the pixel, and its
+    picture (``full.png``) is ``parts.EDGE_STEP`` or more away from the base; thin lines and small
+    islands go as in ``sleeve_gone``, and only pieces touching the pose arm (``SLEEVE_NEAR_PX``) count.
+    R5・R2 do not apply (they are about clothes inside the arm's own range).
+
+    ``(moved, layer pixels)``: the layer takes the moved clothes with their soft rim (``ARM_RIM_PX``),
+    and every pixel of this arm's cut range the candidate's picture shows that neither ``body``
+    (``body_seen``) nor the pose layer shows (what is cut from the body always shows somewhere)."""
+    from .parts import EDGE_STEP  # parts imports this module
+
+    vdir = variant_dir(folder, plan.slot_id, vid)
+    full = compose.to_rgba(Image.open(vdir / "full.png"))
+    mask = compose.to_mask(Image.open(vdir / "mask.png")) > 0
+    w = full.shape[1]
+    pose = plan.layers[vid][:, :, 3] > 0
+    room = mask & side & ~keep_out & ~pose
+    own = mp.owners(c, full[:, :, 3])
+    own_cl = np.isin(own, [mp.PART_INDEX[p] for p in FILL_PARTS if p in c.order])
+    diff = np.abs(full.astype(np.int16) - base.astype(np.int16)).max(axis=2) >= EDGE_STEP
+    m = room & (_clothes_alpha(c) >= GONE_ALPHA) & own_cl & diff
+    r = max(1, mp.scaled_px(SLEEVE_THIN_PX, w))
+    m = _grow_square(mp._erode(m, r), r) & m
+    if m.any():
+        near = mp._dilate(pose, mp.scaled_px(SLEEVE_NEAR_PX, w))
+        lab, n = mp._components(m)
+        hit = np.zeros(n, bool)
+        hit[np.unique(lab[m & near])] = True
+        m[m] = hit[lab[m]]
+    if m.any():
+        lab, n = mp._components(m)
+        small = np.bincount(lab[m], minlength=n) < mp.scaled_area(SLEEVE_ISLAND_PX, w)
+        m[m] = ~small[lab[m]]
+    on = m | (room & (full[:, :, 3] > 0) & _grow_square(m, max(1, mp.scaled_px(ARM_RIM_PX, w))))
+    on |= plan.range & ~pose & ~body & (full[:, :, 3] > 0) & ~keep_out  # 抜いた所は必ずどこかに出る
+    return m, on
+
+
+def _add_moved(folder: str | Path, plan: ArmPlan, vid: str, on: np.ndarray) -> None:
+    """Put the moved-to clothes ``on`` into the pose layer as the candidate's picture shows them
+    (``full.png``; its white rim is taken out at export, ``halo.dehalo``, as for the rest of the layer)."""
+    from .parts import backdrop_like  # parts imports this module
+
+    if not on.any():
+        return
+    full = compose.to_rgba(Image.open(variant_dir(folder, plan.slot_id, vid) / "full.png"))
+    # the soft rim of the redraw has the white backdrop mixed in: those pixels are left out (依頼 11)
+    on = on & ~((full[:, :, 3] < INNER_ALPHA) & backdrop_like(full))
+    plan.layers[vid][on] = full[on]
+
+
+def shown_lost(folder: str | Path, plan: ArmPlan, vid: str, seen: np.ndarray) -> int:
+    """依頼 13 K3: pixels the candidate's picture shows (``GONE_ALPHA`` or more) that are in no layer of
+    the PSD with this pose (``seen``: the body and the other arms at 「基準絵のまま」)."""
+    full = compose.to_rgba(Image.open(variant_dir(folder, plan.slot_id, vid) / "full.png"))
+    return int(((full[:, :, 3] >= GONE_ALPHA) & ~seen & ~(plan.layers[vid][:, :, 3] > 0)).sum())
+
+
+def lost_notes(plans: Mapping[str, ArmPlan], project: Any, width: int) -> list[str]:
+    """依頼 13 K3: warnings for ``shown_lost`` over ``LOST_WARN_PX`` (scaled)."""
+    out = []
+    limit = mp.scaled_area(LOST_WARN_PX, width)
+    for sid, p in plans.items():
+        for vid, n in p.lost.items():
+            if n > limit:
+                s = project.slot(sid)
+                label = next((v.label for v in s.variants if v.id == vid), vid)
+                out.append(f"{s.label}『{label}』で、描き直した絵にある {n:,} 画素が PSD に出ません")
+    return out
+
+
+def _keep_unmoved(plan: ArmPlan, moved: Mapping[str, np.ndarray], own: np.ndarray) -> None:
+    """依頼 13 K1: a sleeve piece leaves its place only when every candidate has moved-to clothes of at
+    least ``MOVED_SHARE`` of its area; else it stays in the body. ``own``: the base's owners. Its
+    pixels Ming gives to another part stay as the base (out of the range and 「基準絵のまま」); those
+    Ming gives to the arm still move with the arm (no trace of the old arm: the cuff, the fingers)
+    and the body is filled under them (``fill``), as under the rest of the arm."""
+    if plan.sleeve is None or not plan.sleeve.any():
+        return
+    lab, n = mp._components(plan.sleeve)
+    sizes = np.bincount(lab[plan.sleeve], minlength=n)
+    got = min((int(m.sum()) for m in moved.values()), default=0)
+    stay = sizes > 0
+    stay &= got < MOVED_SHARE * sizes
+    if not stay.any():
+        return
+    piece = plan.sleeve.copy()
+    piece[plan.sleeve] = stay[lab[plan.sleeve]]
+    kept = piece & (own != mp.PART_INDEX["arms"])
+    plan.kept = kept
+    plan.range = plan.range & ~kept
+    plan.sleeve = plan.sleeve & ~piece
+    plan.layers["default"][kept] = 0  # the body shows the base there
+
+
 _PLAN_CACHE: dict[tuple[Any, ...], dict[str, ArmPlan]] = {}
 
 
@@ -515,12 +634,45 @@ def _plans(folder: str | Path, project: Any, run: mp.MingRun | None, base: np.nd
                 others |= r
         out[sid] = arm_range(folder, project, run, base, sid, others, wrong)
     final = {t: (out[t].range if t in out else r) for t, r in ranges.items()}
+    keeps: dict[str, np.ndarray] = {}
     for sid in ids:
         keep = np.zeros(shape, bool)
         for t, r in final.items():
             if t != sid and (t in mp.FACE_SLOTS or t in mp.ARM_SLOTS or t == "face"):
                 keep |= r
         pose_layers(folder, project, out[sid], keep)
+        keeps[sid] = keep
+    if not ids:
+        return out
+    # 依頼 13 K1: 腕と一緒に動いた服は、抜く・足すをセットに。まず今の体で「動いた先の服」を数え、足りない塊は体に残す
+    sides = mp.arm_sides(run)
+    cands = {sid: _cands(folder, project, sid) for sid in ids}
+    body = body_seen(run, base, out)
+    own = mp.owners(run, base[:, :, 3])
+    for sid in ids:
+        side = sides[mp.ARM_SLOTS[sid]]
+        moved = {vid: moved_to(folder, out[sid], vid, c, side, keeps[sid], body, base)[0]
+                 for vid, c in cands[sid].items()}
+        _keep_unmoved(out[sid], moved, own)
+    # それから、残した塊を入れた体で、動いた先の服をポーズのレイヤーに入れる
+    body = body_seen(run, base, out)
+    for sid in ids:
+        side = sides[mp.ARM_SLOTS[sid]]
+        for vid, c in cands[sid].items():
+            core, on = moved_to(folder, out[sid], vid, c, side, keeps[sid], body, base)
+            _add_moved(folder, out[sid], vid, on)
+            out[sid].moved[vid] = core
+    # 依頼 13 K3: ポーズ 1 つ（もう一方の腕は基準絵のまま）で、描き直した絵にあるのに PSD に出ない画素
+    for sid in ids:
+        seen = body.copy()
+        for t, p in out.items():
+            if t != sid:
+                seen |= p.layers["default"][:, :, 3] > 0
+        for t, r in final.items():  # the other slots' layers (目・眉・口 …) show the base inside their range
+            if t not in out:
+                seen |= r & (base[:, :, 3] > 0)
+        for vid in cands[sid]:
+            out[sid].lost[vid] = shown_lost(folder, out[sid], vid, seen)
     return out
 
 
